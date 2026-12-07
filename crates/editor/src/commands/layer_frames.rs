@@ -485,8 +485,11 @@ fn plan_frames(
 
     let mut after = Vec::new();
     let mut prev = start.0.checked_sub(1).and_then(|f| exposed(FrameIndex(f)));
+    // Pasted frames always start their own key, and the frame after them
+    // gets its own key back.
+    let pasting = pool.is_some();
     for (i, key) in frames.iter().enumerate() {
-        if shown(*key) != shown(prev) {
+        if shown(*key) != shown(prev) || (pasting && i == 0) {
             after.push((
                 FrameIndex(start.0 + i as u32),
                 key.unwrap_or(Keyframe::Empty),
@@ -497,7 +500,7 @@ fn plan_frames(
     // The frame after the range keeps showing what it showed.
     if end.0 < doc.frame_count {
         let at_end = exposed(end);
-        if shown(at_end) != shown(prev) {
+        if shown(at_end) != shown(prev) || (pasting && shown(at_end).is_some()) {
             after.push((end, at_end.unwrap_or(Keyframe::Empty)));
         }
     }
@@ -658,11 +661,6 @@ impl PasteLayerFrames {
     pub fn target(&self, frame_count: u32) -> FrameRange {
         let end = self.at.0.saturating_add(self.copied.frame_count());
         FrameRange::new(self.at, FrameIndex(end.min(frame_count)))
-    }
-
-    /// The layers that were pasted on, once applied.
-    pub fn pasted_layers(&self) -> Vec<LayerId> {
-        self.pasted.iter().map(|r| r.layer).collect()
     }
 }
 

@@ -12,8 +12,8 @@ use crate::tools::ToolController;
 use document::animation_core::{FrameIndex, FrameRange, GroupId, LayerId};
 use document::{CanvasAnchor, CanvasSize, Document, FrameTag, NewDocumentSettings, SettingsError};
 use editor::commands::{
-    DuplicateLayerFrame, InsertLayerFrame, MoveLayerFrames, RemoveLayerFrames, ResizeCanvas,
-    ReverseLayerFrames, SetTags,
+    CopiedFrames, DuplicateLayerFrame, InsertLayerFrame, MoveLayerFrames, PasteLayerFrames,
+    RemoveLayerFrames, ResizeCanvas, ReverseLayerFrames, SetTags,
 };
 use editor::{Command, CommandError, EditorState, History};
 use std::collections::BTreeSet;
@@ -249,6 +249,9 @@ pub struct Session {
     /// Cleared when another document is opened, since items can refer to
     /// its library.
     pub(crate) clipboard: Option<editor::commands::CopiedItems>,
+    /// Timeline frames copied with Cmd/Ctrl+C or the timeline's right-click
+    /// menu. Only one of this and `clipboard` is set: the last copy wins.
+    pub(crate) frame_clipboard: Option<CopiedFrames>,
     /// Artwork waiting for the host to render into a brush picture.
     pub(crate) brush_capture: Option<crate::brush_editor::BrushCapture>,
     /// The Brush Editor window, while open (ADR-024).
@@ -299,6 +302,7 @@ impl Session {
             space_panned: false,
             resize_canvas: None,
             clipboard: None,
+            frame_clipboard: None,
             brush_capture: None,
             brush_editor: None,
             layer_selection: BTreeSet::new(),
@@ -327,6 +331,7 @@ impl Session {
         self.preview.reset(&document);
         self.document = document;
         self.clipboard = None;
+        self.frame_clipboard = None;
         self.history.clear();
         self.path = path;
         self.tools.cancel();
@@ -542,6 +547,67 @@ impl Session {
                 range,
             )));
         }
+    }
+
+    /// Copies the selected frames of the selected layers. Returns whether
+    /// anything was copied.
+    pub fn copy_frames(&mut self) -> bool {
+        let Some(range) = self.frame_selection else {
+            return false;
+        };
+        let copied = CopiedFrames::from_document(&self.document, &self.selected_layers(), range);
+        if copied.is_empty() {
+            self.set_error("Copy Frames: select frames on drawing layers first");
+            return false;
+        }
+        self.set_status(format!(
+            "Copied {} frame(s) on {} layer(s)",
+            copied.frame_count(),
+            copied.layer_count()
+        ));
+        self.frame_clipboard = Some(copied);
+        self.clipboard = None;
+        true
+    }
+
+    /// Whether Paste Frames has frames to paste.
+    pub fn can_paste_frames(&self) -> bool {
+        self.frame_clipboard.is_some()
+    }
+
+    /// Pastes the copied frames from `frame` on: the top copied layer onto
+    /// `layer`, the next onto the drawing layer below it, and so on. The
+    /// pasted frames are selected.
+    pub fn paste_frames_at(&mut self, layer: LayerId, frame: FrameIndex) {
+        let Some(copied) = self.frame_clipboard.clone() else {
+            return;
+        };
+        let targets: Vec<LayerId> = self
+            .document
+            .layers()
+            .iter()
+            .rev()
+            .filter(|l| l.kind.is_drawing())
+            .map(|l| l.id)
+            .skip_while(|&id| id != layer)
+            .take(copied.layer_count())
+            .collect();
+        let layers: Vec<LayerId> = targets
+            .iter()
+            .copied()
+            .filter(|&id| self.document.layers().is_editable(id))
+            .collect();
+        let command = PasteLayerFrames::new(targets, frame, copied);
+        let range = command.target(self.document.frame_count);
+        if self.execute(Box::new(command)).is_err() {
+            return;
+        }
+        self.playback.pause();
+        if let Some(&first) = layers.first() {
+            self.select_layers(first, layers.iter().copied());
+        }
+        self.set_frame(frame);
+        self.frame_selection = Some(range);
     }
 
     /// Jumps to the previous (`forward == false`) or next key on the active layer.
