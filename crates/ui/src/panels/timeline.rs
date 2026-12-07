@@ -641,6 +641,19 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
                 {
                     session.paste_at(layer, frame);
                 }
+                if ui
+                    .add_enabled(
+                        session.frame_selection().is_some_and(|r| r.len() > 1),
+                        egui::Button::new("Reverse Frames"),
+                    )
+                    .on_hover_text(
+                        "Flip the order of the selected frames on the selected layers: the \
+                         last becomes the first",
+                    )
+                    .clicked()
+                {
+                    session.reverse_frame_selection();
+                }
                 ui.separator();
                 if ui
                     .button("Convert to Object")

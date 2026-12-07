@@ -13,7 +13,7 @@ use document::animation_core::{FrameIndex, FrameRange, GroupId, LayerId};
 use document::{CanvasAnchor, CanvasSize, Document, FrameTag, NewDocumentSettings, SettingsError};
 use editor::commands::{
     DuplicateLayerFrame, InsertLayerFrame, MoveLayerFrames, RemoveLayerFrames, ResizeCanvas,
-    SetTags,
+    ReverseLayerFrames, SetTags,
 };
 use editor::{Command, CommandError, EditorState, History};
 use std::collections::BTreeSet;
@@ -531,6 +531,16 @@ impl Session {
         if self.execute(Box::new(command)).is_ok() {
             self.frame_selection = Some(target);
             self.set_frame(FrameIndex(to.0 + playhead));
+        }
+    }
+
+    /// Reverses the order of the selected frames on the selected layers.
+    pub fn reverse_frame_selection(&mut self) {
+        if let Some(range) = self.frame_selection {
+            let _ = self.execute(Box::new(ReverseLayerFrames::new(
+                self.selected_layers(),
+                range,
+            )));
         }
     }
 
