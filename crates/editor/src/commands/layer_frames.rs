@@ -405,6 +405,158 @@ impl Command for MoveLayerFrames {
     }
 }
 
+/// What [`ReverseLayerFrames`] did to one layer, so undo and redo can put
+/// it back exactly.
+#[derive(Debug)]
+struct LayerReversal {
+    layer: LayerId,
+    /// The keys inside the range and at its end, before the reverse.
+    before: Vec<(FrameIndex, Keyframe)>,
+    /// The same frames after it.
+    after: Vec<(FrameIndex, Keyframe)>,
+    /// Drawings copied so no two keys share one.
+    copies: Vec<(DrawingId, DrawingContent)>,
+}
+
+/// Reverses the order of the frames in a range, on some layers only: the
+/// last frame becomes the first and so on, the middle staying in place.
+/// Held frames keep their length. The frames after the range keep their
+/// picture, and other layers, tags and audio clips are left alone. Locked
+/// and audio layers are skipped.
+///
+/// A drawing that ends up on more than one key (one held from before the
+/// range, or held across frames that now come apart) is copied, so editing
+/// one frame never changes another.
+#[derive(Debug)]
+pub struct ReverseLayerFrames {
+    layers: Vec<LayerId>,
+    range: FrameRange,
+    reversals: Vec<LayerReversal>,
+}
+
+impl ReverseLayerFrames {
+    /// Creates the command.
+    pub fn new(layers: Vec<LayerId>, range: FrameRange) -> Self {
+        Self {
+            layers,
+            range,
+            reversals: Vec::new(),
+        }
+    }
+}
+
+/// What a key shows: an empty key shows the same as no key.
+fn shown(key: Option<Keyframe>) -> Option<Keyframe> {
+    key.filter(|k| *k != Keyframe::Empty)
+}
+
+/// Builds the reversal of `range` on `layer`, without changing the document.
+fn plan_reversal(doc: &Document, layer: LayerId, range: FrameRange) -> Option<LayerReversal> {
+    let track = doc.track(layer)?;
+    let FrameRange { start, end } = range;
+    let exposed = |f: FrameIndex| track.exposed_key(f).map(|(_, k)| *k);
+    let in_or_end = |f: FrameIndex| range.contains(f) || f == end;
+    let before: Vec<(FrameIndex, Keyframe)> = track
+        .keys()
+        .filter(|(f, _)| in_or_end(*f))
+        .map(|(f, k)| (f, *k))
+        .collect();
+
+    let frames: Vec<Option<Keyframe>> = (start.0..end.0).map(|f| exposed(FrameIndex(f))).collect();
+    let mut after = Vec::new();
+    let mut prev = start.0.checked_sub(1).and_then(|f| exposed(FrameIndex(f)));
+    for (i, key) in frames.iter().rev().enumerate() {
+        if shown(*key) != shown(prev) {
+            after.push((
+                FrameIndex(start.0 + i as u32),
+                key.unwrap_or(Keyframe::Empty),
+            ));
+        }
+        prev = *key;
+    }
+    // The frame after the range keeps showing what it showed.
+    if end.0 < doc.frame_count {
+        let at_end = exposed(end);
+        if shown(at_end) != shown(prev) {
+            after.push((end, at_end.unwrap_or(Keyframe::Empty)));
+        }
+    }
+
+    // Keys outside the range keep their drawings; any other repeat is copied.
+    let mut used: Vec<DrawingId> = track
+        .keys()
+        .filter(|(f, _)| !in_or_end(*f))
+        .filter_map(|(_, k)| k.drawing())
+        .collect();
+    let mut copies = Vec::new();
+    for (_, key) in &mut after {
+        let Some(id) = key.drawing() else { continue };
+        if used.contains(&id) {
+            let copy = (DrawingId::new(), doc.drawing(id)?.duplicate());
+            *key = Keyframe::Drawing(copy.0);
+            copies.push(copy);
+        } else {
+            used.push(id);
+        }
+    }
+    Some(LayerReversal {
+        layer,
+        before,
+        after,
+        copies,
+    })
+}
+
+/// Replaces the keys of `layer` inside `range` and at its end with `keys`.
+fn set_range_keys(
+    doc: &mut Document,
+    layer: LayerId,
+    range: FrameRange,
+    keys: &[(FrameIndex, Keyframe)],
+) -> Result<(), CommandError> {
+    let track = doc.track_mut(layer).ok_or(CommandError::LayerNotFound)?;
+    for f in range.start.0..=range.end.0 {
+        track.remove_key(FrameIndex(f));
+    }
+    for &(f, key) in keys {
+        track.set_key(f, key);
+    }
+    Ok(())
+}
+
+impl Command for ReverseLayerFrames {
+    fn label(&self) -> &str {
+        "Reverse Frames"
+    }
+
+    fn apply(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        range_in_animation(doc, self.range)?;
+        if self.reversals.is_empty() {
+            for layer in editable_layers(doc, &self.layers)? {
+                self.reversals.extend(plan_reversal(doc, layer, self.range));
+            }
+        }
+        for r in &self.reversals {
+            for (id, content) in &r.copies {
+                doc.insert_drawing(*id, content.clone());
+            }
+            set_range_keys(doc, r.layer, self.range, &r.after)?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        for r in self.reversals.iter().rev() {
+            set_range_keys(doc, r.layer, self.range, &r.before)?;
+            for (id, _) in &r.copies {
+                doc.remove_drawing(*id)
+                    .ok_or(CommandError::DrawingNotFound)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +784,59 @@ mod tests {
             past.apply(&mut d),
             Err(CommandError::FrameOutOfRange { .. })
         ));
+    }
+
+    #[test]
+    fn reverse_swaps_the_ends_and_keeps_the_middle() {
+        let (mut d, a, _) = sample();
+        let t = d.track_mut(a).unwrap();
+        let ids: Vec<DrawingId> = (0..11).map(|_| DrawingId::new()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            t.set_key(FrameIndex(10 + i as u32), Keyframe::Drawing(*id));
+        }
+        let mut d2 = d.clone();
+        for id in &ids {
+            d2.insert_drawing(*id, drawing_with_stroke());
+        }
+        roundtrip(
+            &mut d2,
+            Box::new(ReverseLayerFrames::new(vec![a], range(10, 21))),
+        );
+        assert_eq!(d2.drawing_at(a, FrameIndex(10)), Some(ids[10]), "20 → 10");
+        assert_eq!(d2.drawing_at(a, FrameIndex(12)), Some(ids[8]), "18 → 12");
+        assert_eq!(
+            d2.drawing_at(a, FrameIndex(15)),
+            Some(ids[5]),
+            "middle stays"
+        );
+        assert_eq!(d2.drawing_at(a, FrameIndex(20)), Some(ids[0]), "10 → 20");
+    }
+
+    #[test]
+    fn reverse_keeps_hold_lengths_and_the_frames_after() {
+        let (mut d, a, _) = sample();
+        // a: drawing 0 held 0..3, drawing 3 held 3..6, empty from 6.
+        let first = d.drawing_at(a, FrameIndex(0));
+        let second = d.drawing_at(a, FrameIndex(3));
+        roundtrip(
+            &mut d,
+            Box::new(ReverseLayerFrames::new(vec![a], range(1, 5))),
+        );
+        // Frames 1..5 showed [0, 0, 3, 3]; now [3, 3, 0, 0], and 5 still shows 3.
+        assert_eq!(d.drawing_at(a, FrameIndex(0)), first);
+        assert_eq!(d.drawing_at(a, FrameIndex(1)), second);
+        assert_eq!(d.drawing_at(a, FrameIndex(2)), second);
+        let moved = d.drawing_at(a, FrameIndex(3));
+        assert!(
+            moved.is_some() && moved != first,
+            "a repeated drawing is copied"
+        );
+        assert_eq!(d.drawing_at(a, FrameIndex(4)), moved);
+        let after = d.drawing_at(a, FrameIndex(5));
+        assert!(
+            after.is_some() && after != second,
+            "5 keeps its picture, copied"
+        );
+        assert_eq!(d.drawing_at(a, FrameIndex(6)), None);
     }
 }
