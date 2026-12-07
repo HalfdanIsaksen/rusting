@@ -1,11 +1,12 @@
 //! Frame edits that act on one layer only and keep the animation length.
 
-use super::{editable_layer, frame_in_range};
+use super::{drawing_layer, editable_layer, frame_in_range};
 use crate::{Command, CommandError};
 use animation_core::{DrawingId, FrameIndex, FrameRange, LayerId};
 use document::Document;
 use document::drawing::DrawingContent;
 use document::timeline::{Keyframe, RemovedFrames};
+use std::collections::BTreeMap;
 
 /// The layers of `layers` that frame edits may change: drawing layers that
 /// are not locked. Fails with [`CommandError::LayerLocked`] if none are left.
@@ -405,10 +406,10 @@ impl Command for MoveLayerFrames {
     }
 }
 
-/// What [`ReverseLayerFrames`] did to one layer, so undo and redo can put
-/// it back exactly.
+/// What [`ReverseLayerFrames`] or [`PasteLayerFrames`] did to one layer, so
+/// undo and redo can put it back exactly.
 #[derive(Debug)]
-struct LayerReversal {
+struct LayerRewrite {
     layer: LayerId,
     /// The keys inside the range and at its end, before the reverse.
     before: Vec<(FrameIndex, Keyframe)>,
@@ -431,7 +432,7 @@ struct LayerReversal {
 pub struct ReverseLayerFrames {
     layers: Vec<LayerId>,
     range: FrameRange,
-    reversals: Vec<LayerReversal>,
+    reversals: Vec<LayerRewrite>,
 }
 
 impl ReverseLayerFrames {
@@ -450,8 +451,28 @@ fn shown(key: Option<Keyframe>) -> Option<Keyframe> {
     key.filter(|k| *k != Keyframe::Empty)
 }
 
-/// Builds the reversal of `range` on `layer`, without changing the document.
-fn plan_reversal(doc: &Document, layer: LayerId, range: FrameRange) -> Option<LayerReversal> {
+/// What `layer` shows on each frame of `range` (`None`: nothing).
+fn exposed_frames(doc: &Document, layer: LayerId, range: FrameRange) -> Vec<Option<Keyframe>> {
+    let Some(track) = doc.track(layer) else {
+        return Vec::new();
+    };
+    (range.start.0..range.end.0)
+        .map(|f| track.exposed_key(FrameIndex(f)).map(|(_, k)| *k))
+        .collect()
+}
+
+/// Builds the keys that make `layer` show `frames` from `range.start` on,
+/// without changing the document. The frame after the range keeps its
+/// picture. Drawings come from `pool` and are always copied when it is
+/// given; otherwise they come from the document and are copied only when
+/// one would be on two keys.
+fn plan_frames(
+    doc: &Document,
+    layer: LayerId,
+    range: FrameRange,
+    frames: &[Option<Keyframe>],
+    pool: Option<&BTreeMap<DrawingId, DrawingContent>>,
+) -> Option<LayerRewrite> {
     let track = doc.track(layer)?;
     let FrameRange { start, end } = range;
     let exposed = |f: FrameIndex| track.exposed_key(f).map(|(_, k)| *k);
@@ -462,10 +483,9 @@ fn plan_reversal(doc: &Document, layer: LayerId, range: FrameRange) -> Option<La
         .map(|(f, k)| (f, *k))
         .collect();
 
-    let frames: Vec<Option<Keyframe>> = (start.0..end.0).map(|f| exposed(FrameIndex(f))).collect();
     let mut after = Vec::new();
     let mut prev = start.0.checked_sub(1).and_then(|f| exposed(FrameIndex(f)));
-    for (i, key) in frames.iter().rev().enumerate() {
+    for (i, key) in frames.iter().enumerate() {
         if shown(*key) != shown(prev) {
             after.push((
                 FrameIndex(start.0 + i as u32),
@@ -489,17 +509,22 @@ fn plan_reversal(doc: &Document, layer: LayerId, range: FrameRange) -> Option<La
         .filter_map(|(_, k)| k.drawing())
         .collect();
     let mut copies = Vec::new();
-    for (_, key) in &mut after {
+    for &mut (at, ref mut key) in &mut after {
         let Some(id) = key.drawing() else { continue };
-        if used.contains(&id) {
-            let copy = (DrawingId::new(), doc.drawing(id)?.duplicate());
+        let from_pool = pool.is_some() && at != end;
+        if from_pool || used.contains(&id) {
+            let content = match pool {
+                Some(pool) if from_pool => pool.get(&id)?,
+                _ => doc.drawing(id)?,
+            };
+            let copy = (DrawingId::new(), content.duplicate());
             *key = Keyframe::Drawing(copy.0);
             copies.push(copy);
         } else {
             used.push(id);
         }
     }
-    Some(LayerReversal {
+    Some(LayerRewrite {
         layer,
         before,
         after,
@@ -533,7 +558,10 @@ impl Command for ReverseLayerFrames {
         range_in_animation(doc, self.range)?;
         if self.reversals.is_empty() {
             for layer in editable_layers(doc, &self.layers)? {
-                self.reversals.extend(plan_reversal(doc, layer, self.range));
+                let mut frames = exposed_frames(doc, layer, self.range);
+                frames.reverse();
+                self.reversals
+                    .extend(plan_frames(doc, layer, self.range, &frames, None));
             }
         }
         for r in &self.reversals {
@@ -548,6 +576,134 @@ impl Command for ReverseLayerFrames {
     fn undo(&mut self, doc: &mut Document) -> Result<(), CommandError> {
         for r in self.reversals.iter().rev() {
             set_range_keys(doc, r.layer, self.range, &r.before)?;
+            for (id, _) in &r.copies {
+                doc.remove_drawing(*id)
+                    .ok_or(CommandError::DrawingNotFound)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Frames copied from the timeline: what each layer showed on each frame of
+/// the copied range, with their own copy of every drawing, so later edits
+/// don't change what gets pasted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CopiedFrames {
+    /// One row per copied layer, top layer first.
+    rows: Vec<Vec<Option<Keyframe>>>,
+    drawings: BTreeMap<DrawingId, DrawingContent>,
+}
+
+impl CopiedFrames {
+    /// Copies `range` of the drawing layers among `layers` (audio layers
+    /// are left out). Locked layers can be copied.
+    pub fn from_document(doc: &Document, layers: &[LayerId], range: FrameRange) -> Self {
+        let rows: Vec<Vec<Option<Keyframe>>> = layers
+            .iter()
+            .filter(|&&id| drawing_layer(doc, id).is_ok())
+            .map(|&id| exposed_frames(doc, id, range))
+            .filter(|row| !row.is_empty())
+            .collect();
+        let drawings = rows
+            .iter()
+            .flatten()
+            .filter_map(|k| k.and_then(|k| k.drawing()))
+            .filter_map(|id| Some((id, doc.drawing(id)?.clone())))
+            .collect();
+        Self { rows, drawings }
+    }
+
+    /// How many layers were copied.
+    pub fn layer_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// How many frames were copied.
+    pub fn frame_count(&self) -> u32 {
+        self.rows.first().map_or(0, |r| r.len() as u32)
+    }
+
+    /// Whether nothing was copied.
+    pub fn is_empty(&self) -> bool {
+        self.frame_count() == 0
+    }
+}
+
+/// Pastes copied frames from `at` on, the first copied layer onto the
+/// first of `layers`, the second onto the second and so on. The frames they
+/// cover are replaced, cut short at the end of the animation; the frame
+/// after keeps its picture. Every pasted drawing is a new copy. Locked and
+/// audio target layers are skipped.
+#[derive(Debug)]
+pub struct PasteLayerFrames {
+    layers: Vec<LayerId>,
+    at: FrameIndex,
+    copied: CopiedFrames,
+    pasted: Vec<LayerRewrite>,
+}
+
+impl PasteLayerFrames {
+    /// Creates the command.
+    pub fn new(layers: Vec<LayerId>, at: FrameIndex, copied: CopiedFrames) -> Self {
+        Self {
+            layers,
+            at,
+            copied,
+            pasted: Vec::new(),
+        }
+    }
+
+    /// The frames the paste covers in a document `frame_count` frames long.
+    pub fn target(&self, frame_count: u32) -> FrameRange {
+        let end = self.at.0.saturating_add(self.copied.frame_count());
+        FrameRange::new(self.at, FrameIndex(end.min(frame_count)))
+    }
+
+    /// The layers that were pasted on, once applied.
+    pub fn pasted_layers(&self) -> Vec<LayerId> {
+        self.pasted.iter().map(|r| r.layer).collect()
+    }
+}
+
+impl Command for PasteLayerFrames {
+    fn label(&self) -> &str {
+        "Paste Frames"
+    }
+
+    fn apply(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        let range = self.target(doc.frame_count);
+        range_in_animation(doc, range)?;
+        if self.pasted.is_empty() {
+            for (&layer, row) in self.layers.iter().zip(&self.copied.rows) {
+                if editable_layer(doc, layer).is_ok() {
+                    let row = &row[..range.len() as usize];
+                    self.pasted.extend(plan_frames(
+                        doc,
+                        layer,
+                        range,
+                        row,
+                        Some(&self.copied.drawings),
+                    ));
+                }
+            }
+            if self.pasted.is_empty() {
+                return Err(CommandError::LayerLocked);
+            }
+        }
+        for r in &self.pasted {
+            for (id, content) in &r.copies {
+                doc.insert_drawing(*id, content.clone());
+            }
+            set_range_keys(doc, r.layer, range, &r.after)?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        let range = self.target(doc.frame_count);
+        for r in self.pasted.iter().rev() {
+            set_range_keys(doc, r.layer, range, &r.before)?;
             for (id, _) in &r.copies {
                 doc.remove_drawing(*id)
                     .ok_or(CommandError::DrawingNotFound)?;
@@ -838,5 +994,45 @@ mod tests {
             "5 keeps its picture, copied"
         );
         assert_eq!(d.drawing_at(a, FrameIndex(6)), None);
+    }
+
+    #[test]
+    fn copied_frames_paste_elsewhere_as_new_drawings() {
+        let (mut d, a, b) = sample();
+        // a shows [0, 0, 0, 3] on 0..4, b shows [-, -, 2, 2].
+        let copied = CopiedFrames::from_document(&d, &[a, b], range(0, 4));
+        assert_eq!((copied.layer_count(), copied.frame_count()), (2, 4));
+        let a0 = d.drawing_at(a, FrameIndex(0));
+        roundtrip(
+            &mut d,
+            Box::new(PasteLayerFrames::new(vec![b, a], FrameIndex(10), copied)),
+        );
+        // a's frames went onto b.
+        let pasted = d.drawing_at(b, FrameIndex(10));
+        assert!(pasted.is_some() && pasted != a0, "a new copy");
+        assert_eq!(d.drawing_at(b, FrameIndex(12)), pasted);
+        assert_ne!(d.drawing_at(b, FrameIndex(13)), pasted);
+        // b's frames went onto a: nothing, nothing, then its drawing.
+        assert_eq!(d.drawing_at(a, FrameIndex(11)), None);
+        assert!(d.drawing_at(a, FrameIndex(12)).is_some());
+        assert_eq!(
+            d.drawing_at(a, FrameIndex(14)),
+            None,
+            "after keeps its picture"
+        );
+        let held = d.drawing_at(b, FrameIndex(14));
+        assert!(held.is_some() && held != pasted, "b's held drawing, copied");
+    }
+
+    #[test]
+    fn paste_is_cut_short_at_the_end() {
+        let (mut d, a, _) = sample();
+        let copied = CopiedFrames::from_document(&d, &[a], range(0, 6));
+        roundtrip(
+            &mut d,
+            Box::new(PasteLayerFrames::new(vec![a], FrameIndex(21), copied)),
+        );
+        assert!(d.drawing_at(a, FrameIndex(23)).is_some());
+        assert!(d.track(a).unwrap().keys().all(|(f, _)| f.0 < 24));
     }
 }
