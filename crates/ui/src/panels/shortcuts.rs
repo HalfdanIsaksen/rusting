@@ -313,7 +313,7 @@ fn type_on_canvas(ctx: &egui::Context, session: &mut Session) {
 }
 
 /// Cmd/Ctrl+C, X and V arrive as clipboard events, not key presses: copy,
-/// cut or paste canvas items (see [`crate::clipboard`]). A paste of text
+/// cut or paste canvas items, or copy selected timeline frames (see [`crate::clipboard`]). A paste of text
 /// some other app put on the clipboard is ignored.
 fn clipboard_events(ctx: &egui::Context, session: &mut Session) {
     #[derive(PartialEq)]
@@ -343,7 +343,12 @@ fn clipboard_events(ctx: &egui::Context, session: &mut Session) {
     for action in actions {
         match action {
             Action::Copy => {
-                if session.copy_selection() {
+                let copied = if session.frame_selection().is_some() {
+                    session.copy_frames()
+                } else {
+                    session.copy_selection()
+                };
+                if copied {
                     ctx.copy_text(crate::clipboard::CLIPBOARD_MARKER.to_owned());
                 }
             }

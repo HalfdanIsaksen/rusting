@@ -4,7 +4,7 @@ use super::shortcuts;
 use crate::session::{DiscardAction, ExportKind, Request, Session};
 use egui::{Atom, Button, Checkbox, KeyboardShortcut, RichText};
 
-fn item<'a>(ui: &egui::Ui, text: &'a str, shortcut: &KeyboardShortcut) -> Button<'a> {
+pub(crate) fn item<'a>(ui: &egui::Ui, text: &'a str, shortcut: &KeyboardShortcut) -> Button<'a> {
     Button::new(text).shortcut_text(ui.ctx().format_shortcut(shortcut))
 }
 
