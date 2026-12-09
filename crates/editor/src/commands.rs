@@ -20,7 +20,10 @@ pub use fill::{AddFill, RemoveFill, ReplaceFill};
 pub use frames::{DuplicateFrame, InsertFrames, MoveFrames, RemoveFrames};
 pub use groups::{GroupLayers, MoveGroup, SetGroup, UngroupLayers};
 pub use image::{AddImage, RemoveImage};
-pub use layer_frames::{DuplicateLayerFrame, InsertLayerFrame, MoveLayerFrames, RemoveLayerFrames};
+pub use layer_frames::{
+    CopiedFrames, DuplicateLayerFrame, InsertLayerFrame, MoveLayerFrames, PasteLayerFrames,
+    RemoveLayerFrames, ReverseLayerFrames,
+};
 pub use layers::DuplicateLayer;
 pub use merge::MergeSameColour;
 pub use opacity::SetOpacity;
@@ -174,7 +177,7 @@ pub(crate) fn not_object_frame(
 }
 
 /// Fails unless `layer` exists and is a drawing layer (not an audio layer).
-fn drawing_layer(doc: &Document, layer: LayerId) -> Result<(), CommandError> {
+pub(crate) fn drawing_layer(doc: &Document, layer: LayerId) -> Result<(), CommandError> {
     match doc.layers().get(layer) {
         None => Err(CommandError::LayerNotFound),
         Some(l) if l.is_audio() => Err(CommandError::AudioLayer),

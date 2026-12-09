@@ -654,6 +654,45 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
                 {
                     session.paste_at(layer, frame);
                 }
+                if ui
+                    .add_enabled(
+                        session.frame_selection().is_some(),
+                        super::menu::item(ui, "Copy Frames", &shortcuts::COPY),
+                    )
+                    .on_hover_text("Copy the selected frames on the selected layers")
+                    .clicked()
+                    && session.copy_frames()
+                {
+                    ui.ctx()
+                        .copy_text(crate::clipboard::CLIPBOARD_MARKER.to_owned());
+                }
+                if let Some((layer, frame)) = cell
+                    && ui
+                        .add_enabled(
+                            session.can_paste_frames(),
+                            super::menu::item(ui, "Paste Frames", &shortcuts::PASTE),
+                        )
+                        .on_hover_text(
+                            "Paste the copied frames here, replacing the frames they cover; \
+                             several copied layers go onto this layer and the ones below",
+                        )
+                        .clicked()
+                {
+                    session.paste_frames_at(layer, frame);
+                }
+                if ui
+                    .add_enabled(
+                        session.frame_selection().is_some_and(|r| r.len() > 1),
+                        egui::Button::new("Reverse Frames"),
+                    )
+                    .on_hover_text(
+                        "Flip the order of the selected frames on the selected layers: the \
+                         last becomes the first",
+                    )
+                    .clicked()
+                {
+                    session.reverse_frame_selection();
+                }
                 ui.separator();
                 if ui
                     .button("Convert to Object")

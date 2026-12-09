@@ -2,8 +2,8 @@
 class Rusting < Formula
   desc "Open-source 2D vector animation software"
   homepage "https://github.com/HalfdanIsaksen/rusting"
-  url "https://github.com/HalfdanIsaksen/rusting/releases/download/v0.2.2/rusting-0.2.2-universal-apple-darwin.tar.gz"
-  sha256 "612356a3c5ac4616469740bd5c4a0de7464cfa53f4e85d17117e6834a3e6d052"
+  url "https://github.com/HalfdanIsaksen/rusting/releases/download/v0.2.3/rusting-0.2.3-universal-apple-darwin.tar.gz"
+  sha256 "20ebb06a160f260b743812f2689ce7659ddc5a786843f7d6a354c75389cd07c3"
   license "MIT"
 
   depends_on :macos

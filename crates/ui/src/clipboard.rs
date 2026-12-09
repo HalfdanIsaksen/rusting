@@ -1,6 +1,10 @@
 //! Copy, cut and paste of canvas items (Edit → Copy / Cut / Paste, the
 //! canvas and timeline right-click menus, and Cmd/Ctrl+C / X / V).
 //!
+//! With frames selected in the timeline, Cmd/Ctrl+C copies those frames
+//! instead, and Cmd/Ctrl+V pastes them at the playhead
+//! ([`Session::copy_frames`]); the last copy wins.
+//!
 //! Copy keeps the selected strokes, fills and pictures in the session.
 //! Paste adds fresh copies to the active layer at the current frame (or to
 //! a timeline cell), at the same coordinates they were copied from, as one
@@ -55,6 +59,7 @@ impl Session {
         }
         let count = copied.len();
         self.clipboard = Some(copied);
+        self.frame_clipboard = None;
         self.set_status(format!("Copied {}", items_text(count)));
         true
     }
@@ -78,11 +83,16 @@ impl Session {
         true
     }
 
-    /// Pastes the copied items on the active layer at the current frame.
+    /// Pastes what was copied last on the active layer at the current
+    /// frame: canvas items, or timeline frames.
     pub fn paste(&mut self) {
         if let Some(layer) = self.state.active_layer {
             let frame = self.current_frame();
-            self.paste_at(layer, frame);
+            if self.can_paste_frames() {
+                self.paste_frames_at(layer, frame);
+            } else {
+                self.paste_at(layer, frame);
+            }
         } else {
             self.set_error("Paste: no layer selected — add a layer first");
         }
@@ -232,5 +242,32 @@ mod tests {
         assert_eq!(s.state.active_layer, Some(top));
         assert_eq!(s.current_frame(), FrameIndex(3));
         assert_eq!(items_at(&s, top, 3).len(), 1);
+    }
+
+    #[test]
+    fn copied_frames_paste_at_the_playhead() {
+        let (mut s, layer) = drawn();
+        s.clear_selection();
+        s.select_frames_to(FrameIndex(1));
+        assert!(s.copy_frames());
+        assert!(!s.can_paste());
+        s.clear_frame_selection();
+        s.set_frame(FrameIndex(6));
+        s.paste();
+        assert_eq!(s.history.undo_label(), Some("Paste Frames"));
+        assert_eq!(items_at(&s, layer, 6).len(), 1);
+        assert_ne!(items_at(&s, layer, 6), items_at(&s, layer, 0), "a copy");
+        assert_eq!(
+            s.frame_selection(),
+            Some(document::animation_core::FrameRange::new(
+                FrameIndex(6),
+                FrameIndex(8)
+            ))
+        );
+        // Copying canvas items again makes Paste paste items.
+        s.set_frame(FrameIndex(0));
+        s.select_all();
+        assert!(s.copy_selection());
+        assert!(!s.can_paste_frames());
     }
 }
