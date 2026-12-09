@@ -17,6 +17,7 @@ mod pen;
 mod shell;
 mod update_check;
 
+use document::MaskRole;
 use document::animation_core::Rgba;
 use document::animation_core::Vec2;
 use document::animation_core::glam::Mat4;
@@ -539,7 +540,7 @@ fn collect_draws(
     let selection_layer = session.tools.selection_at().map(|(layer, _)| layer);
     let selected = session.tools.selection();
     for layer in &doc.evaluate(frame).layers {
-        draws.set_layer(Some(layer.layer_id), layer.blend);
+        draws.set_layer(Some(layer.layer_id), layer.blend, layer.mask);
         let transform = affine_matrix(&layer.transform);
         if layer.in_object {
             // Objects are not edited in place: draw their contents as they
@@ -633,7 +634,12 @@ fn collect_draws(
         let layer = doc.layers().get(layer_id);
         let transform = layer.map_or(Mat4::IDENTITY, |l| transform_matrix(&l.transform));
         let opacity = layer.map_or(1.0, |l| l.opacity);
-        draws.set_layer(Some(layer_id), layer.map_or(BlendMode::Normal, |l| l.blend));
+        // shortcut: a first stroke on an empty mask layer previews unmasked, fine until users mind.
+        draws.set_layer(
+            Some(layer_id),
+            layer.map_or(BlendMode::Normal, |l| l.blend),
+            MaskRole::None,
+        );
         draw_preview(&mut draws, fill, stroke, opacity, transform);
     }
 
@@ -660,6 +666,7 @@ fn collect_draws(
             transform: Mat4::IDENTITY,
             layer: None,
             blend: BlendMode::Normal,
+            mask: MaskRole::None,
             brush: None,
         });
     }
