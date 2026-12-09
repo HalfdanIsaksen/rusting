@@ -9,16 +9,20 @@
 //! select its layers, drag it to move the whole group, right-click it to
 //! rename or ungroup. Drag a layer between a group's rows to put it in the
 //! group, or out of them to take it out.
+//!
+//! Right-click a layer to make it a mask (or an inverted mask) over the
+//! layer below (ADR-027); mask layers show a mask icon.
 
 use super::timeline::{NUMBERS_HEIGHT, ROW_HEIGHT, RULER_HEIGHT, Row, RowKind};
 use crate::icons::{self, IconFn};
 use crate::session::Session;
 use document::animation_core::{GroupId, LayerId};
-use document::scene::{BlendMode, LayerStack};
+use document::scene::{BlendMode, LayerStack, MaskMode};
 use editor::Command;
 use editor::commands::{
     AddLayer, Batch, DuplicateLayer, GroupLayers, MoveGroup, MoveLayer, RemoveLayer, RenameLayer,
-    SetGroup, SetLayerBlend, SetLayerLocked, SetLayerVisible, SetOpacity, UngroupLayers,
+    SetGroup, SetLayerBlend, SetLayerLocked, SetLayerMask, SetLayerVisible, SetOpacity,
+    UngroupLayers,
 };
 use egui::{Pos2, Rect, Sense, Stroke, vec2};
 
@@ -273,6 +277,20 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             name_rect.min.x = folder_rect.right() + 2.0;
         }
 
+        if let Some(mode) = row.mask {
+            let mask_rect = Rect::from_center_size(
+                Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
+                vec2(ICON_SIZE, ICON_SIZE),
+            );
+            let color = if row.shown {
+                visuals.text_color()
+            } else {
+                visuals.text_color().gamma_multiply(0.4)
+            };
+            icons::mask(&painter, mask_rect, color, mode == MaskMode::Inverted);
+            name_rect.min.x = mask_rect.right() + 2.0;
+        }
+
         if row.audio {
             let speaker_rect = Rect::from_center_size(
                 Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
@@ -371,6 +389,37 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
                     {
                         convert = Some(id);
                         ui.close();
+                    }
+                    ui.separator();
+                    for (mask, label, tip) in [
+                        (None, "No Mask", "An ordinary layer"),
+                        (
+                            Some(MaskMode::Normal),
+                            "Mask Layer Below",
+                            "The layer below shows only where this layer has paint; \
+                             this layer's own artwork is not shown",
+                        ),
+                        (
+                            Some(MaskMode::Inverted),
+                            "Inverted Mask",
+                            "The layer below shows everywhere except where this layer \
+                             has paint",
+                        ),
+                    ] {
+                        let enabled = mask.is_none() || row.can_mask;
+                        if ui
+                            .add_enabled(enabled, egui::Button::selectable(row.mask == mask, label))
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(
+                                "Needs a drawing layer below that isn't a mask itself",
+                            )
+                            .clicked()
+                        {
+                            if row.mask != mask {
+                                commands.push(Box::new(SetLayerMask::new(id, mask)));
+                            }
+                            ui.close();
+                        }
                     }
                 });
             }

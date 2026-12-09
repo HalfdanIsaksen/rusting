@@ -56,7 +56,7 @@ Set `RUST_LOG=debug` for more log output.
 | Document | What it covers |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Crate dependency graph, data model, coordinate spaces, frame flow |
-| [docs/decisions/](docs/decisions/) | Architecture decision records (ADR-001 to ADR-026) |
+| [docs/decisions/](docs/decisions/) | Architecture decision records (ADR-001 to ADR-027) |
 | [docs/roadmap.md](docs/roadmap.md) | Development phases and their acceptance criteria |
 | [docs/smoke-test.md](docs/smoke-test.md) | Manual end-to-end test checklist |
 | [docs/releasing.md](docs/releasing.md) | How to tag a release and update the Homebrew tap |
@@ -121,6 +121,7 @@ The tool strip runs down the side of the canvas:
 - Layer controls in the timeline's layer column: add, duplicate, remove, rename (`F2` or double-click), drag to reorder, show/hide and lock/unlock, per layer or all at once.
 - **Layer opacity**: each layer row has an opacity field (0–100%). Drag it sideways or click it to type a value; one drag is one undo step.
 - **Layer groups**: select layers and press the folder button to put them in a group (a folder). The group gets a header row with its own show/hide, lock and opacity, which apply to all its layers, and an arrow to fold it. Click the header to select the group's layers, double-click to rename it, drag it to move the whole group, and right-click it (or use the ungroup button) to ungroup. Drag a layer between a group's rows to put it in the group, or out of them to take it out.
+- **Layer masks**: right-click a layer → **Mask Layer Below** to make it a mask: the layer directly below shows only where the mask layer has paint, and the mask's own artwork is not shown. **Inverted Mask** does the opposite and cuts the mask's shape out of the layer below. Soft brush edges, gradients and the mask layer's opacity mask partly. Mask layers show a half-filled circle icon. Hiding the mask layer turns the masking off, **No Mask** makes it an ordinary layer again. The layer below must be a drawing layer that isn't a mask itself. Masks show in the preview and in every export, but are ignored inside objects.
 - Select several layers with `Cmd/Ctrl`+click (toggle) or `Shift`+click (range); duplicate and remove act on the whole selection.
 - **Audio layers**: File → Import… also takes MP3 and WAV sounds. Each goes onto a new audio layer on top (speaker icon), starting at frame 1, and into the Library. Its row shows the clip with its waveform; drag the clip along the row to change where the sound starts. The sound plays in sync with playback, and scrubbing or stepping while paused plays a short snippet of the frame. The eye button mutes the layer. With an audio layer selected, Tool Settings sets the clip's volume and start frame. Inserting, deleting and moving frames move clips with them. Exported videos have no sound yet.
 - Onion skin (View → Onion skin).

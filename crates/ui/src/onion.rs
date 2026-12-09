@@ -78,7 +78,11 @@ impl OnionSkin {
         let after = self.after.min(MAX_ONION_RANGE);
         let mut skins = Vec::new();
         let stack = doc.layers();
-        for layer in stack.iter().filter(|l| stack.is_visible(l.id)) {
+        // Mask layers are never shown (ADR-027), so neither are their skins.
+        for layer in stack
+            .iter()
+            .filter(|l| l.mask.is_none() && stack.is_visible(l.id))
+        {
             let Some(track) = doc.track(layer.id) else {
                 continue;
             };
