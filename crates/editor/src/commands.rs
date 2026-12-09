@@ -33,7 +33,7 @@ pub use symbols::{
 use crate::{Command, CommandError};
 use animation_core::{DrawingId, Fps, FrameIndex, GroupId, LayerId, StrokeId};
 use document::drawing::{DrawingContent, Stroke, VectorDrawing};
-use document::scene::{BlendMode, Layer};
+use document::scene::{BlendMode, Layer, MaskMode};
 use document::timeline::Keyframe;
 use document::{Document, FrameTag, RemovedLayer};
 
@@ -586,6 +586,41 @@ impl SetLayerBlend {
 impl Command for SetLayerBlend {
     fn label(&self) -> &str {
         "Set Layer Blend Mode"
+    }
+
+    fn apply(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        self.swap(doc)
+    }
+
+    fn undo(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        self.swap(doc)
+    }
+}
+
+/// Makes a layer a mask over the layer below, or an ordinary layer again
+/// with `None` (ADR-027).
+#[derive(Debug)]
+pub struct SetLayerMask {
+    id: LayerId,
+    mask: Option<MaskMode>,
+}
+
+impl SetLayerMask {
+    /// Creates the command.
+    pub fn new(id: LayerId, mask: Option<MaskMode>) -> Self {
+        Self { id, mask }
+    }
+
+    fn swap(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        let layer = doc.layer_mut(self.id).ok_or(CommandError::LayerNotFound)?;
+        std::mem::swap(&mut layer.mask, &mut self.mask);
+        Ok(())
+    }
+}
+
+impl Command for SetLayerMask {
+    fn label(&self) -> &str {
+        "Set Layer Mask"
     }
 
     fn apply(&mut self, doc: &mut Document) -> Result<(), CommandError> {

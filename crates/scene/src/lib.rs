@@ -6,5 +6,5 @@ pub mod layer;
 
 pub use layer::{
     Arrangement, AudioClip, BlendMode, GroupError, Layer, LayerGroup, LayerKind, LayerStack,
-    Transform2D,
+    MaskMode, Transform2D,
 };
