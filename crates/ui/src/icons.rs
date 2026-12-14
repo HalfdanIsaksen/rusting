@@ -528,6 +528,26 @@ pub fn speaker(painter: &Painter, rect: Rect, color: Color32) {
     }
 }
 
+/// A circle with its left half filled (a mask layer, ADR-027), or its
+/// right half when `inverted`.
+pub fn mask(painter: &Painter, rect: Rect, color: Color32, inverted: bool) {
+    let half = std::f32::consts::FRAC_PI_2;
+    let (from, to) = if inverted {
+        (-half, half)
+    } else {
+        (half, 3.0 * half)
+    };
+    painter.add(PathShape::convex_polygon(
+        arc(rect, (0.5, 0.5), (0.36, 0.36), from, to),
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(PathShape::closed_line(
+        arc(rect, (0.5, 0.5), (0.36, 0.36), 0.0, 4.0 * half),
+        PathStroke::new(line_width(rect), color),
+    ));
+}
+
 /// A folder (a layer group).
 pub fn folder(painter: &Painter, rect: Rect, color: Color32) {
     outline(

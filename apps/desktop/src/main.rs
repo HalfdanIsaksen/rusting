@@ -22,6 +22,7 @@ use document::animation_core::Vec2;
 use document::animation_core::glam::Mat4;
 use document::drawing::{Fill, ItemId, PaintItem, Stroke, VectorDrawing};
 use document::scene::BlendMode;
+use document::{MaskRole, RenderLayer};
 use renderer::{
     CanvasFrame, CanvasRenderer, DrawListBuilder, Gpu, Mesh, OffscreenRenderer, StrokeDraw,
     StrokeKey, Viewport, affine_matrix, fill_color, fill_gradient, stroke_color, transform_matrix,
@@ -538,8 +539,32 @@ fn collect_draws(
     let reshape = session.tools.transform_preview();
     let selection_layer = session.tools.selection_at().map(|(layer, _)| layer);
     let selected = session.tools.selection();
-    for layer in &doc.evaluate(frame).layers {
-        draws.set_layer(Some(layer.layer_id), layer.blend);
+    let list = doc.evaluate(frame);
+    // View → Show Mask (ADR-027): the active mask layer is drawn once more
+    // on top, tinted and unmasked, so its shape shows while it masks.
+    let shown_mask = session.shown_mask();
+    let mut mask_preview = preview.clone().filter(|(id, ..)| Some(*id) == shown_mask);
+    let overlay = list
+        .layers
+        .iter()
+        .filter(|l| l.mask == MaskRole::Mask && Some(l.layer_id) == shown_mask)
+        .map(|l| {
+            let plain = RenderLayer {
+                blend: BlendMode::Normal,
+                mask: MaskRole::None,
+                ..*l
+            };
+            (plain, true)
+        });
+    let layers: Vec<_> = list
+        .layers
+        .iter()
+        .map(|l| (*l, false))
+        .chain(overlay)
+        .collect();
+    for (layer, is_overlay) in &layers {
+        draws.set_tint(is_overlay.then_some(ui::session::MASK_TINT));
+        draws.set_layer(Some(layer.layer_id), layer.blend, layer.mask);
         let transform = affine_matrix(&layer.transform);
         if layer.in_object {
             // Objects are not edited in place: draw their contents as they
@@ -567,8 +592,13 @@ fn collect_draws(
         };
         // The stroke or shape being drawn on this layer is drawn where it
         // will land in the paint order (ADR-010).
+        let source = if *is_overlay {
+            &mut mask_preview
+        } else {
+            &mut preview
+        };
         let with_preview =
-            preview
+            source
                 .take_if(|(id, ..)| *id == layer.layer_id)
                 .map(|(_, fill, stroke)| {
                     ui::paint_order::with_preview(layer.drawing, fill, stroke, preview_order)
@@ -628,13 +658,21 @@ fn collect_draws(
             }
         }
     }
+    draws.set_tint(None);
     // The active layer shows nothing yet at this frame: draw the preview on top.
     if let Some((layer_id, fill, stroke)) = preview {
+        draws.set_tint((Some(layer_id) == shown_mask).then_some(ui::session::MASK_TINT));
         let layer = doc.layers().get(layer_id);
         let transform = layer.map_or(Mat4::IDENTITY, |l| transform_matrix(&l.transform));
         let opacity = layer.map_or(1.0, |l| l.opacity);
-        draws.set_layer(Some(layer_id), layer.map_or(BlendMode::Normal, |l| l.blend));
+        // shortcut: a first stroke on an empty mask layer previews unmasked, fine until users mind.
+        draws.set_layer(
+            Some(layer_id),
+            layer.map_or(BlendMode::Normal, |l| l.blend),
+            MaskRole::None,
+        );
         draw_preview(&mut draws, fill, stroke, opacity, transform);
+        draws.set_tint(None);
     }
 
     if shell.debug.test_triangle {
@@ -660,6 +698,7 @@ fn collect_draws(
             transform: Mat4::IDENTITY,
             layer: None,
             blend: BlendMode::Normal,
+            mask: MaskRole::None,
             brush: None,
         });
     }

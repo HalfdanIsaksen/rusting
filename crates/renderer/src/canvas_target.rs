@@ -15,7 +15,8 @@ pub const CANVAS_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 /// A 4x MSAA colour buffer (plus depth) and the single-sample texture it
 /// resolves into, plus two single-sample textures for compositing layers
 /// with blend modes: one a layer resolves into, and a scratch copy of the
-/// canvas to ping-pong with the resolved texture.
+/// canvas to ping-pong with the resolved texture. A fourth holds the layer
+/// mask (ADR-027) while a masked layer composites.
 #[derive(Debug)]
 pub struct CanvasTarget {
     size: (u32, u32),
@@ -26,6 +27,7 @@ pub struct CanvasTarget {
     display_view: wgpu::TextureView,
     layer_view: wgpu::TextureView,
     scratch_view: wgpu::TextureView,
+    mask_view: wgpu::TextureView,
 }
 
 impl CanvasTarget {
@@ -91,6 +93,7 @@ impl CanvasTarget {
         };
         let layer_view = single("canvas-layer");
         let scratch_view = single("canvas-scratch");
+        let mask_view = single("canvas-mask");
         let msaa_view = msaa.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
         let resolve_view = resolved.create_view(&wgpu::TextureViewDescriptor {
@@ -112,6 +115,7 @@ impl CanvasTarget {
             display_view,
             layer_view,
             scratch_view,
+            mask_view,
         }
     }
 
@@ -160,6 +164,10 @@ impl CanvasTarget {
 
     pub(crate) fn scratch_view(&self) -> &wgpu::TextureView {
         &self.scratch_view
+    }
+
+    pub(crate) fn mask_view(&self) -> &wgpu::TextureView {
+        &self.mask_view
     }
 }
 

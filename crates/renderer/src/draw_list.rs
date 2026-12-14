@@ -13,7 +13,7 @@ use crate::stroke_cache::{StrokeCache, StrokeKey};
 use animation_core::glam::Mat4;
 use animation_core::{AssetId, LayerId, Rgba};
 use document::scene::BlendMode;
-use document::{Asset, RenderList};
+use document::{Asset, MaskRole, RenderList};
 use drawing::{BrushData, Fill, Gradient, Image, PaintItem, Stroke, tessellate, tessellate_fill};
 use std::collections::BTreeMap;
 
@@ -49,6 +49,8 @@ pub struct DrawListBuilder<'a> {
     draws: Vec<StrokeDraw>,
     layer: Option<LayerId>,
     blend: BlendMode,
+    mask: MaskRole,
+    tint: Option<Rgba>,
     assets: Option<&'a BTreeMap<AssetId, Asset>>,
     /// Brushes not (yet) in the library, e.g. a built-in brush whose first
     /// stroke is being drawn.
@@ -64,6 +66,8 @@ impl<'a> DrawListBuilder<'a> {
             draws: Vec::new(),
             layer: None,
             blend: BlendMode::Normal,
+            mask: MaskRole::None,
+            tint: None,
             assets: None,
             extra_brushes: Vec::new(),
         }
@@ -83,16 +87,30 @@ impl<'a> DrawListBuilder<'a> {
         self
     }
 
-    /// Strokes and fills added from now on belong to `layer` and blend with
-    /// `blend` (initially no layer, Normal).
-    pub fn set_layer(&mut self, layer: Option<LayerId>, blend: BlendMode) {
+    /// Strokes and fills added from now on belong to `layer`, blend with
+    /// `blend` and play `mask` in a layer mask (initially no layer, Normal,
+    /// no mask).
+    pub fn set_layer(&mut self, layer: Option<LayerId>, blend: BlendMode, mask: MaskRole) {
         self.layer = layer;
         self.blend = blend;
+        self.mask = mask;
+    }
+
+    /// Draws added from now on take `tint`'s colour, their alpha times its
+    /// alpha, and no gradient; `None` (the initial state) keeps their own
+    /// colours. The editor's Show Mask overlay uses it.
+    pub fn set_tint(&mut self, tint: Option<Rgba>) {
+        self.tint = tint;
+    }
+
+    fn tinted(&self, color: Rgba) -> Rgba {
+        self.tint.map_or(color, |t| t.with_opacity(color.a))
     }
 
     /// Adds a stroke drawn in `color` through `transform`: stamped with its
     /// brush if it has one in the library, otherwise as a solid mesh.
     pub fn stroke(&mut self, stroke: &Stroke, color: Rgba, transform: Mat4) {
+        let color = self.tinted(color);
         let brush = stroke.style.brush.and_then(|id| {
             let data = self
                 .assets
@@ -119,6 +137,7 @@ impl<'a> DrawListBuilder<'a> {
                 transform,
                 layer: self.layer,
                 blend: self.blend,
+                mask: self.mask,
                 brush: Some(BrushDraw {
                     asset,
                     grain_scale: data.settings.grain_scale,
@@ -139,6 +158,7 @@ impl<'a> DrawListBuilder<'a> {
             transform,
             layer: self.layer,
             blend: self.blend,
+            mask: self.mask,
             brush: None,
         });
     }
@@ -146,6 +166,8 @@ impl<'a> DrawListBuilder<'a> {
     /// Adds a fill drawn in `color` (blending into `gradient`, if any)
     /// through `transform`.
     pub fn fill(&mut self, fill: &Fill, color: Rgba, gradient: Option<Gradient>, transform: Mat4) {
+        let color = self.tinted(color);
+        let gradient = gradient.filter(|_| self.tint.is_none());
         self.cache
             .ensure(self.device, fill.id, StrokeKey::of_fill(fill), || {
                 Some(tessellate_fill(fill))
@@ -157,6 +179,7 @@ impl<'a> DrawListBuilder<'a> {
             transform,
             layer: self.layer,
             blend: self.blend,
+            mask: self.mask,
             brush: None,
         });
     }
@@ -168,11 +191,12 @@ impl<'a> DrawListBuilder<'a> {
         self.cache.ensure_image(self.device, image);
         self.draws.push(StrokeDraw {
             id: image.id.into(),
-            color: Rgba::WHITE.with_opacity(image.opacity * opacity),
+            color: self.tinted(Rgba::WHITE.with_opacity(image.opacity * opacity)),
             gradient: None,
             transform,
             layer: self.layer,
             blend: self.blend,
+            mask: self.mask,
             brush: None,
         });
     }
@@ -198,7 +222,7 @@ impl<'a> DrawListBuilder<'a> {
     /// Hidden layers are already left out of `list`.
     pub fn render_list(&mut self, list: &RenderList<'_>) {
         for layer in &list.layers {
-            self.set_layer(Some(layer.layer_id), layer.blend);
+            self.set_layer(Some(layer.layer_id), layer.blend, layer.mask);
             let transform = affine_matrix(&layer.transform);
             for item in layer.drawing.paint_order() {
                 match item {

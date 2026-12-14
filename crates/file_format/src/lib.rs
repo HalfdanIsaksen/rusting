@@ -95,7 +95,11 @@ use std::path::{Path, PathBuf};
 ///   `brush` asset reference (absent means a solid stroke; ADR-022). v13
 ///   files need no migration. Older builds must reject these files: they
 ///   would fail on the unknown asset kind, or draw brushed strokes solid.
-pub const FORMAT_VERSION: u32 = 14;
+/// - 15: layers may have a `mask` of `"Normal"` or `"Inverted"`, making them
+///   a mask over the layer directly below (absent means an ordinary layer;
+///   ADR-027). v14 files need no migration. Older builds must reject these
+///   files: they would draw the mask's artwork instead of hiding with it.
+pub const FORMAT_VERSION: u32 = 15;
 
 /// File extension for project files (without the dot).
 pub const FILE_EXTENSION: &str = "rusting";
@@ -1573,6 +1577,23 @@ mod tests {
         let (doc, _, _) = audio_sample();
         let v13 = edit_json(&doc, |j| j["format_version"] = 13.into());
         assert_eq!(from_str(&v13).unwrap(), doc);
+    }
+
+    #[test]
+    fn version_14_files_load_unchanged() {
+        let (doc, _) = brush_sample();
+        let v14 = edit_json(&doc, |j| j["format_version"] = 14.into());
+        assert_eq!(from_str(&v14).unwrap(), doc);
+    }
+
+    #[test]
+    fn masks_roundtrip() {
+        let mut doc = sample();
+        let top = doc.add_layer("Mask");
+        doc.layer_mut(top).unwrap().mask = Some(document::scene::MaskMode::Inverted);
+        let text = to_string(&doc).unwrap();
+        assert!(text.contains("\"mask\": \"Inverted\""), "{text}");
+        assert_eq!(from_str(&text).unwrap(), doc);
     }
 
     #[test]

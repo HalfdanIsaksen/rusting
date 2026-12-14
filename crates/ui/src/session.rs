@@ -9,7 +9,7 @@ use crate::panels::dock::PanelLayout;
 use crate::playback::{Playback, PlaybackEvent, PlaybackWatch};
 use crate::preview::Preview;
 use crate::tools::ToolController;
-use document::animation_core::{FrameIndex, FrameRange, GroupId, LayerId};
+use document::animation_core::{FrameIndex, FrameRange, GroupId, LayerId, Rgba};
 use document::{CanvasAnchor, CanvasSize, Document, FrameTag, NewDocumentSettings, SettingsError};
 use editor::commands::{
     CopiedFrames, DuplicateLayerFrame, InsertLayerFrame, MoveLayerFrames, PasteLayerFrames,
@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 /// File extension of native project files.
 pub const PROJECT_EXTENSION: &str = "rusting";
+
+/// Colour of the Show Mask overlay (ADR-027): the mask's paint, tinted
+/// like Clip Studio Paint's mask area. Its alpha is the overlay's opacity.
+pub const MASK_TINT: Rgba = Rgba::new(0.45, 0.25, 0.95, 0.5);
 
 /// How long a status message stays visible.
 pub const STATUS_DURATION: Duration = Duration::from_secs(5);
@@ -230,6 +234,9 @@ pub struct Session {
     pub playback: Playback,
     /// Onion-skin settings.
     pub onion: OnionSkin,
+    /// View → Show Mask: while the active layer is a mask, its paint is
+    /// drawn tinted over the canvas (see [`Self::shown_mask`]).
+    pub show_mask: bool,
     /// View → Preview: the preview window and its own playback.
     pub preview: Preview,
     /// Canvas tool settings and the gesture in progress.
@@ -294,6 +301,7 @@ impl Session {
             path,
             playback,
             onion: OnionSkin::default(),
+            show_mask: false,
             preview,
             tools: ToolController::default(),
             timeline: TimelineView::default(),
@@ -636,6 +644,13 @@ impl Session {
             self.layer_selection.clear();
             self.set_active_layer(layer);
         }
+    }
+
+    /// The mask layer whose paint the canvas draws as a tinted overlay: the
+    /// active layer, if it is a mask and Show Mask is on (ADR-027).
+    pub fn shown_mask(&self) -> Option<LayerId> {
+        let layer = self.document.layers().get(self.state.active_layer?)?;
+        (self.show_mask && layer.mask.is_some()).then_some(layer.id)
     }
 
     /// Makes `layer` the layer drawing tools act on, keeping the rest of the
@@ -1246,6 +1261,26 @@ mod tests {
         assert!(s.state.can_draw(&s.document));
         assert!(!s.is_dirty());
         assert_eq!(s.title(), "Untitled — Rusting");
+    }
+
+    #[test]
+    fn show_mask_applies_only_while_a_mask_layer_is_active() {
+        let mut s = Session::new();
+        let bottom = s.state.active_layer.unwrap();
+        let add = AddLayer::new("Mask");
+        let mask = add.layer_id();
+        s.execute(Box::new(add)).unwrap();
+        s.execute(Box::new(editor::commands::SetLayerMask::new(
+            mask,
+            Some(document::scene::MaskMode::Normal),
+        )))
+        .unwrap();
+        s.select_layer(mask);
+        assert_eq!(s.shown_mask(), None);
+        s.show_mask = true;
+        assert_eq!(s.shown_mask(), Some(mask));
+        s.select_layer(bottom);
+        assert_eq!(s.shown_mask(), None);
     }
 
     #[test]

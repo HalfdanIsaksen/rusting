@@ -88,6 +88,15 @@ impl BlendMode {
     }
 }
 
+/// How a mask layer hides the layer directly below it (ADR-027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MaskMode {
+    /// The layer below shows only where the mask has paint.
+    Normal,
+    /// The layer below shows everywhere except where the mask has paint.
+    Inverted,
+}
+
 /// A sound placed on the timeline: library audio asset `asset` starts
 /// playing at frame `start` (ADR-020).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,6 +161,9 @@ pub struct Layer {
     /// What the layer holds; absent in files means [`LayerKind::Drawing`].
     #[serde(default, skip_serializing_if = "LayerKind::is_drawing")]
     pub kind: LayerKind,
+    /// Makes this a mask over the layer directly below (ADR-027).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskMode>,
 }
 
 impl Layer {
@@ -167,6 +179,7 @@ impl Layer {
             transform: Transform2D::IDENTITY,
             group: None,
             kind: LayerKind::Drawing,
+            mask: None,
         }
     }
 
@@ -458,6 +471,21 @@ impl LayerStack {
     pub fn effective_opacity(&self, layer: LayerId) -> f32 {
         let own = self.get(layer).map_or(0.0, |l| l.opacity);
         own * self.group_of(layer).map_or(1.0, |g| g.opacity)
+    }
+
+    /// The layer a mask layer hides: the drawing layer directly below it,
+    /// unless that is a mask itself. `None` for non-mask layers.
+    pub fn mask_target(&self, mask: LayerId) -> Option<&Layer> {
+        let index = self.index_of(mask)?;
+        self.layers[index].mask?;
+        let below = self.layers.get(index.checked_sub(1)?)?;
+        (below.kind.is_drawing() && below.mask.is_none()).then_some(below)
+    }
+
+    /// The shown mask layer over `layer`, if any (ADR-027).
+    pub fn mask_over(&self, layer: LayerId) -> Option<&Layer> {
+        let above = self.layers.get(self.index_of(layer)? + 1)?;
+        (self.is_visible(above.id) && self.mask_target(above.id).is_some()).then_some(above)
     }
 
     /// Moves a whole group so its bottom layer lands at `new_bottom`

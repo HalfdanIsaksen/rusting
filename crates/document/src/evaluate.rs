@@ -12,7 +12,7 @@ use animation_core::glam::Affine2;
 use animation_core::{FrameIndex, LayerId, SymbolId, Vec2};
 use drawing::VectorDrawing;
 use drawing::select::rect_union;
-use scene::BlendMode;
+use scene::{BlendMode, MaskMode};
 use timeline::{InstanceKey, Keyframe, Track};
 
 /// How deep symbols may nest inside each other. Deeper instances (only
@@ -41,6 +41,26 @@ pub struct RenderLayer<'a> {
     /// rather than from the layer's own drawing key. Editing tools leave
     /// such drawings alone.
     pub in_object: bool,
+    /// The layer's part in a layer mask (ADR-027).
+    pub mask: MaskRole,
+}
+
+/// A render layer's part in a layer mask (ADR-027). In a [`RenderList`]
+/// the `Mask` layers come right after the `Masked` layers they hide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskRole {
+    /// Drawn as usual.
+    #[default]
+    None,
+    /// Not drawn: its alpha decides how much of the `Masked` layers before
+    /// it shows.
+    Mask,
+    /// Shown only where the following `Mask` layers have paint, or only
+    /// where they have none when `inverted`.
+    Masked {
+        /// Whether the mask is inverted.
+        inverted: bool,
+    },
 }
 
 /// What to draw for one frame, bottom-to-top. Hidden layers (or layers in a
@@ -87,6 +107,7 @@ struct Context {
     opacity: f32,
     transform: Affine2,
     depth: usize,
+    mask: MaskRole,
 }
 
 impl Document {
@@ -103,12 +124,28 @@ impl Document {
             let Some(track) = self.track(layer.id) else {
                 continue;
             };
+            let mask = if layer.mask.is_some() {
+                // A mask needs a target that drew something this frame;
+                // the target is directly below, so it drew last.
+                let target = stack.mask_target(layer.id).map(|t| t.id);
+                if target.is_none() || layers.last().map(|l: &RenderLayer| l.layer_id) != target {
+                    continue;
+                }
+                MaskRole::Mask
+            } else {
+                stack
+                    .mask_over(layer.id)
+                    .map_or(MaskRole::None, |m| MaskRole::Masked {
+                        inverted: m.mask == Some(MaskMode::Inverted),
+                    })
+            };
             let context = Context {
                 layer_id: layer.id,
                 blend: layer.blend,
                 opacity: stack.effective_opacity(layer.id),
                 transform: layer.transform.to_affine(),
                 depth: 0,
+                mask,
             };
             self.push_exposed(track, frame, context, &mut layers);
         }
@@ -138,6 +175,7 @@ impl Document {
                 opacity: 1.0,
                 transform: Affine2::IDENTITY,
                 depth: 0,
+                mask: MaskRole::None,
             };
             self.push_instance(&key, 0, context, &mut layers);
         }
@@ -158,6 +196,7 @@ impl Document {
             opacity: 1.0,
             transform: l.transform.to_affine(),
             depth: 0,
+            mask: MaskRole::None,
         };
         self.push_instance(&key, frame.0 - at.0, context, &mut layers);
         RenderList { layers }.bounds()
@@ -181,6 +220,7 @@ impl Document {
                         transform: context.transform,
                         drawing,
                         in_object: context.depth > 0,
+                        mask: context.mask,
                     });
                 }
             }
@@ -229,6 +269,8 @@ impl Document {
                 opacity: opacity * stack.effective_opacity(layer.id),
                 transform: placed * layer.transform.to_affine(),
                 depth: context.depth + 1,
+                // shortcut: mask flags inside objects are ignored, nest masks there if users ask.
+                mask: context.mask,
             };
             self.push_exposed(track, inner, inner_context, out);
         }
@@ -242,7 +284,7 @@ mod tests {
     use animation_core::DrawingId;
     use animation_core::Interpolation;
     use drawing::{BrushStyle, DrawingContent, Stroke, StrokePoint};
-    use scene::{Layer, LayerGroup};
+    use scene::{Layer, LayerGroup, MaskMode};
     use timeline::{InstanceMode, InstanceTransform};
 
     #[test]
@@ -280,6 +322,64 @@ mod tests {
 
         d.move_layer(top, 0);
         assert_eq!(ids(&d, 0), [top, bottom]);
+    }
+
+    #[test]
+    fn a_mask_layer_follows_the_layer_it_hides() {
+        let mut d = Document::new(
+            "T",
+            CanvasSize {
+                width: 100,
+                height: 100,
+            },
+        );
+        let art = d.add_layer("art");
+        let mask = d.add_layer("mask");
+        for layer in [art, mask] {
+            let drawing = d.add_drawing(DrawingContent::default());
+            d.track_mut(layer)
+                .unwrap()
+                .set_key(FrameIndex(0), Keyframe::Drawing(drawing));
+        }
+        let roles = |d: &Document, f| {
+            d.evaluate(FrameIndex(f))
+                .layers
+                .iter()
+                .map(|l| (l.layer_id, l.mask))
+                .collect::<Vec<_>>()
+        };
+        let plain = [(art, MaskRole::None), (mask, MaskRole::None)];
+        assert_eq!(roles(&d, 0), plain);
+
+        d.layer_mut(mask).unwrap().mask = Some(MaskMode::Normal);
+        let masked = |inverted| [(art, MaskRole::Masked { inverted }), (mask, MaskRole::Mask)];
+        assert_eq!(roles(&d, 0), masked(false));
+        d.layer_mut(mask).unwrap().mask = Some(MaskMode::Inverted);
+        assert_eq!(roles(&d, 0), masked(true));
+
+        // A hidden mask hides nothing.
+        d.layer_mut(mask).unwrap().visible = false;
+        assert_eq!(roles(&d, 0), [(art, MaskRole::None)]);
+        d.layer_mut(mask).unwrap().visible = true;
+
+        // Nothing to hide: the mask is not drawn.
+        d.track_mut(art)
+            .unwrap()
+            .set_key(FrameIndex(3), Keyframe::Empty);
+        assert_eq!(roles(&d, 3), []);
+        d.layer_mut(art).unwrap().visible = false;
+        assert_eq!(roles(&d, 0), []);
+        d.layer_mut(art).unwrap().visible = true;
+
+        // A mask at the bottom, or over another mask, has no target.
+        d.move_layer(mask, 0);
+        assert_eq!(roles(&d, 0), [(art, MaskRole::None)]);
+        d.layer_mut(art).unwrap().mask = Some(MaskMode::Normal);
+        assert_eq!(roles(&d, 0), []);
+        d.layer_mut(mask).unwrap().mask = None;
+        d.move_layer(mask, 1);
+        d.layer_mut(art).unwrap().mask = None;
+        assert_eq!(roles(&d, 0), plain);
     }
 
     #[test]

@@ -4,9 +4,13 @@
 
 // Index into `BlendMode::ALL`.
 override MODE: u32 = 0u;
+// Layer mask (ADR-027): 0 none, 1 the layer shows where the mask has paint,
+// 2 inverted: where it has none.
+override MASK: u32 = 0u;
 
 @group(0) @binding(0) var backdrop: texture_2d<f32>;
 @group(0) @binding(1) var layer: texture_2d<f32>;
+@group(0) @binding(2) var mask: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -65,7 +69,11 @@ fn blend(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(position.xy);
     let b = textureLoad(backdrop, pixel, 0);
-    let s = textureLoad(layer, pixel, 0);
+    var s = textureLoad(layer, pixel, 0);
+    if MASK != 0u {
+        let coverage = textureLoad(mask, pixel, 0).a;
+        s *= select(coverage, 1.0 - coverage, MASK == 2u);
+    }
     let cb = b.rgb / max(b.a, 1e-6);
     let cs = s.rgb / max(s.a, 1e-6);
     // Source-over with the blended colour where both are present.

@@ -93,6 +93,7 @@ fn renders_workspace_background_and_strokes() {
         transform: Mat4::IDENTITY,
         layer: None,
         blend: Default::default(),
+        mask: Default::default(),
         brush: None,
     }];
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -203,6 +204,7 @@ fn translucent_stroke_covers_each_pixel_once() {
             transform: Mat4::IDENTITY,
             layer: None,
             blend: Default::default(),
+            mask: Default::default(),
             brush: None,
         },
         StrokeDraw {
@@ -212,6 +214,7 @@ fn translucent_stroke_covers_each_pixel_once() {
             transform: Mat4::IDENTITY,
             layer: None,
             blend: Default::default(),
+            mask: Default::default(),
             brush: None,
         },
     ];

@@ -17,7 +17,7 @@ pub use assets::{Asset, AssetKind, AudioData, AudioFormat};
 pub use audio::SoundingClip;
 pub use canvas::CanvasAnchor;
 pub use document::{CanvasSize, Document, FrameTag, RemovedLayer};
-pub use evaluate::{RenderLayer, RenderList};
+pub use evaluate::{MaskRole, RenderLayer, RenderList};
 pub use new_document::{NewDocumentSettings, SettingsError, Template};
 pub use symbol::Symbol;
 

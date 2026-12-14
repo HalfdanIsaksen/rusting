@@ -11,7 +11,7 @@ use crate::session::{Session, TimelineView};
 use document::Document;
 use document::animation_core::{Fps, FrameIndex, GroupId, Interpolation, LayerId};
 use document::drawing::DrawingContent;
-use document::scene::BlendMode;
+use document::scene::{BlendMode, MaskMode};
 use document::timeline::Keyframe;
 use editor::commands::{
     AddKeyframe, ClearFrame, KeyframeKind, MoveKeyframe, MoveLayerFrames, RemoveKeyframe,
@@ -348,6 +348,11 @@ pub(super) struct Row {
     pub(super) collapsed: bool,
     /// Whether it is an audio layer (ADR-020).
     pub(super) audio: bool,
+    /// Layers only: the layer's mask mode, if it is a mask (ADR-027).
+    pub(super) mask: Option<MaskMode>,
+    /// Layers only: whether it can be a mask, being a drawing layer over
+    /// a drawing layer that is not a mask.
+    pub(super) can_mask: bool,
 }
 
 impl Row {
@@ -381,6 +386,8 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
                 group: Some(g.id),
                 collapsed: collapsed.contains(&g.id),
                 audio: false,
+                mask: None,
+                can_mask: false,
             });
         }
         current = l.group;
@@ -398,6 +405,12 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
             group: l.group,
             collapsed: false,
             audio: l.is_audio(),
+            mask: l.mask,
+            can_mask: l.kind.is_drawing()
+                && stack
+                    .index_of(l.id)
+                    .and_then(|i| stack.iter().nth(i.checked_sub(1)?))
+                    .is_some_and(|below| below.kind.is_drawing() && below.mask.is_none()),
         });
     }
     rows

@@ -16,8 +16,8 @@ use crate::stroke_cache::{
 use crate::viewport::Viewport;
 use animation_core::glam::{Affine2, Mat4, Quat, Vec2};
 use animation_core::{AssetId, LayerId, Rgba, StrokeId};
-use document::RenderList;
 use document::scene::{BlendMode, Transform2D};
+use document::{MaskRole, RenderList};
 use drawing::{Fill, Gradient, Image, PaintItem, Stroke};
 use std::ops::Range;
 
@@ -92,6 +92,9 @@ pub struct StrokeDraw {
     pub layer: Option<LayerId>,
     /// How the draw's layer combines with what is below it.
     pub blend: BlendMode,
+    /// The draw's part in a layer mask (ADR-027): `Mask` draws are not
+    /// shown but hide the `Masked` draws right before them.
+    pub mask: MaskRole,
     /// For a brushed stroke ([`MeshId::Brushed`]): its brush and grain
     /// settings. `None` for everything else.
     pub brush: Option<BrushDraw>,
@@ -353,7 +356,7 @@ impl CanvasRenderer {
 
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite"),
-            entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+            entries: &[0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
@@ -364,8 +367,10 @@ impl CanvasRenderer {
                 count: None,
             }),
         });
-        let composite = (0..BlendMode::ALL.len())
-            .map(|mode| create_composite_pipeline(device, &composite_layout, mode))
+        // Indexed by mask (none, normal, inverted) times mode.
+        let composite = (0..3)
+            .flat_map(|mask| (0..BlendMode::ALL.len()).map(move |mode| (mask, mode)))
+            .map(|(mask, mode)| create_composite_pipeline(device, &composite_layout, mode, mask))
             .collect();
 
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
@@ -472,7 +477,14 @@ impl CanvasRenderer {
                 let draw = match item {
                     PaintItem::Image(image) => {
                         self.strokes.ensure_image(device, image);
-                        image_draw(image, layer.opacity, transform, layer.layer_id, layer.blend)
+                        image_draw(
+                            image,
+                            layer.opacity,
+                            transform,
+                            layer.layer_id,
+                            layer.blend,
+                            layer.mask,
+                        )
                     }
                     PaintItem::Fill(fill) => {
                         self.strokes
@@ -486,6 +498,7 @@ impl CanvasRenderer {
                             transform,
                             layer: Some(layer.layer_id),
                             blend: layer.blend,
+                            mask: layer.mask,
                             brush: None,
                         }
                     }
@@ -501,6 +514,7 @@ impl CanvasRenderer {
                             transform,
                             layer: Some(layer.layer_id),
                             blend: layer.blend,
+                            mask: layer.mask,
                             brush: None,
                         }
                     }
@@ -625,10 +639,13 @@ impl CanvasRenderer {
         };
         // Each group composites from one canvas texture into the other;
         // start where the last composite lands in the resolved texture.
-        let canvases = [self.target.resolve_view(), self.target.scratch_view()];
+        let canvases = [
+            self.target.resolve_view().clone(),
+            self.target.scratch_view().clone(),
+        ];
         let mut current = groups.len() % 2;
 
-        let mut pass = self.begin_msaa_pass(encoder, canvases[current], clear);
+        let mut pass = self.begin_msaa_pass(encoder, &canvases[current], clear);
         if chrome == Chrome::Editor {
             pass.set_pipeline(&self.frame.pipeline);
             pass.set_bind_group(0, &self.frame.bind_group, &[]);
@@ -641,58 +658,24 @@ impl CanvasRenderer {
         }
         drop(pass);
 
-        for (range, blend) in groups {
+        for group in groups {
+            if let Some((_, mask)) = &group.mask {
+                let mut pass = self.begin_msaa_pass(
+                    encoder,
+                    self.target.mask_view(),
+                    wgpu::Color::TRANSPARENT,
+                );
+                if let Some((sx, sy, sw, sh)) = scissor {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                }
+                self.draw_range(&mut pass, frame.strokes, mask.clone());
+            }
             let mut pass =
                 self.begin_msaa_pass(encoder, self.target.layer_view(), wgpu::Color::TRANSPARENT);
             if let Some((sx, sy, sw, sh)) = scissor {
                 pass.set_scissor_rect(sx, sy, sw, sh);
             }
-            pass.set_pipeline(&self.stroke_globals.pipeline);
-            pass.set_bind_group(0, &self.stroke_globals.bind_group, &[]);
-            let mut drawing = Kind::Mesh;
-            for (slot, draw) in (range.start as u64..).zip(&frame.strokes[range]) {
-                let kind = match draw.id {
-                    MeshId::Image(_) => Kind::Image,
-                    MeshId::Brushed(_) => Kind::Brush,
-                    MeshId::Stroke(_) | MeshId::Fill(_) => Kind::Mesh,
-                };
-                let texture = match kind {
-                    Kind::Image => self.strokes.texture(draw.id),
-                    Kind::Brush => match draw.brush {
-                        Some(brush) => self.strokes.brush_texture(brush.asset),
-                        None => None,
-                    },
-                    Kind::Mesh => None,
-                };
-                if kind != Kind::Mesh {
-                    let Some(texture) = texture else {
-                        continue;
-                    };
-                    pass.set_bind_group(2, texture, &[]);
-                }
-                if kind != drawing {
-                    drawing = kind;
-                    pass.set_pipeline(match kind {
-                        Kind::Mesh => &self.stroke_globals.pipeline,
-                        Kind::Image => &self.image_pipeline,
-                        Kind::Brush => &self.brush_pipeline,
-                    });
-                    pass.set_bind_group(0, &self.stroke_globals.bind_group, &[]);
-                }
-                let Some(mesh) = self.strokes.get(draw.id) else {
-                    continue;
-                };
-                let Some((vertices, indices)) = &mesh.buffers else {
-                    continue;
-                };
-                let Ok(offset) = u32::try_from(slot * self.draw_stride) else {
-                    break;
-                };
-                pass.set_bind_group(1, &self.draw_bind_group, &[offset]);
-                pass.set_vertex_buffer(0, vertices.slice(..));
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-            }
+            self.draw_range(&mut pass, frame.strokes, group.range.clone());
             drop(pass);
 
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -701,11 +684,15 @@ impl CanvasRenderer {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(canvases[current]),
+                        resource: wgpu::BindingResource::TextureView(&canvases[current]),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(self.target.layer_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(self.target.mask_view()),
                     },
                 ],
             });
@@ -713,7 +700,7 @@ impl CanvasRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: canvases[current],
+                    view: &canvases[current],
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -723,12 +710,74 @@ impl CanvasRenderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.composite[blend_index(blend)]);
+            let mask = match group.mask {
+                None => 0,
+                Some((false, _)) => 1,
+                Some((true, _)) => 2,
+            };
+            pass.set_pipeline(
+                &self.composite[mask * BlendMode::ALL.len() + blend_index(group.blend)],
+            );
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         if !self.keep_unused {
             self.strokes.evict_unused(DEFAULT_MAX_UNUSED_RENDERS);
+        }
+    }
+
+    /// Draws `strokes[range]` into `pass`.
+    fn draw_range(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        strokes: &[StrokeDraw],
+        range: Range<usize>,
+    ) {
+        pass.set_pipeline(&self.stroke_globals.pipeline);
+        pass.set_bind_group(0, &self.stroke_globals.bind_group, &[]);
+        let mut drawing = Kind::Mesh;
+        for (slot, draw) in (range.start as u64..).zip(&strokes[range]) {
+            let kind = match draw.id {
+                MeshId::Image(_) => Kind::Image,
+                MeshId::Brushed(_) => Kind::Brush,
+                MeshId::Stroke(_) | MeshId::Fill(_) => Kind::Mesh,
+            };
+            let texture = match kind {
+                Kind::Image => self.strokes.texture(draw.id),
+                Kind::Brush => match draw.brush {
+                    Some(brush) => self.strokes.brush_texture(brush.asset),
+                    None => None,
+                },
+                Kind::Mesh => None,
+            };
+            if kind != Kind::Mesh {
+                let Some(texture) = texture else {
+                    continue;
+                };
+                pass.set_bind_group(2, texture, &[]);
+            }
+            if kind != drawing {
+                drawing = kind;
+                pass.set_pipeline(match kind {
+                    Kind::Mesh => &self.stroke_globals.pipeline,
+                    Kind::Image => &self.image_pipeline,
+                    Kind::Brush => &self.brush_pipeline,
+                });
+                pass.set_bind_group(0, &self.stroke_globals.bind_group, &[]);
+            }
+            let Some(mesh) = self.strokes.get(draw.id) else {
+                continue;
+            };
+            let Some((vertices, indices)) = &mesh.buffers else {
+                continue;
+            };
+            let Ok(offset) = u32::try_from(slot * self.draw_stride) else {
+                break;
+            };
+            pass.set_bind_group(1, &self.draw_bind_group, &[offset]);
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
         }
     }
 
@@ -896,6 +945,7 @@ pub(crate) fn image_draw(
     transform: Mat4,
     layer: LayerId,
     blend: BlendMode,
+    mask: MaskRole,
 ) -> StrokeDraw {
     StrokeDraw {
         id: image.id.into(),
@@ -904,6 +954,7 @@ pub(crate) fn image_draw(
         transform,
         layer: Some(layer),
         blend,
+        mask,
         brush: None,
     }
 }
@@ -966,20 +1017,63 @@ fn upload_texture(
     Some(texture.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
+/// Draws composited onto the canvas in one go.
+#[derive(Clone, Debug, PartialEq)]
+struct Group {
+    /// The draws shown.
+    range: Range<usize>,
+    blend: BlendMode,
+    /// For masked draws: whether the mask is inverted, and the mask's draws
+    /// (possibly none: an empty mask).
+    mask: Option<(bool, Range<usize>)>,
+}
+
 /// Splits draws into groups composited one at a time: a run of Normal draws
 /// is one group (source-over is associative, so they can share a texture);
-/// a layer with another mode is its own group.
-fn blend_groups(draws: &[StrokeDraw]) -> Vec<(Range<usize>, BlendMode)> {
-    let mut groups: Vec<(Range<usize>, BlendMode)> = Vec::new();
+/// a layer with another mode, or with a mask, is its own group. `Mask`
+/// draws join the masked group right before them; any other is dropped.
+fn blend_groups(draws: &[StrokeDraw]) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
     for (i, draw) in draws.iter().enumerate() {
-        match groups.last_mut() {
-            Some((range, blend))
-                if *blend == draw.blend
+        let last = groups.last_mut();
+        match (draw.mask, last) {
+            (
+                MaskRole::Mask,
+                Some(Group {
+                    mask: Some((_, mask)),
+                    ..
+                }),
+            ) => {
+                if mask.start == mask.end {
+                    *mask = i..i;
+                }
+                mask.end = i + 1;
+            }
+            (MaskRole::Mask, _) => {}
+            (MaskRole::Masked { inverted }, Some(g))
+                if g.mask
+                    .as_ref()
+                    .is_some_and(|(inv, m)| *inv == inverted && m.is_empty())
+                    && g.blend == draw.blend
+                    && draws[i - 1].layer == draw.layer =>
+            {
+                g.range.end = i + 1;
+            }
+            (MaskRole::None, Some(g))
+                if g.mask.is_none()
+                    && g.blend == draw.blend
                     && (draw.blend == BlendMode::Normal || draws[i - 1].layer == draw.layer) =>
             {
-                range.end = i + 1;
+                g.range.end = i + 1;
             }
-            _ => groups.push((i..i + 1, draw.blend)),
+            (role, _) => groups.push(Group {
+                range: i..i + 1,
+                blend: draw.blend,
+                mask: match role {
+                    MaskRole::Masked { inverted } => Some((inverted, i..i)),
+                    _ => None,
+                },
+            }),
         }
     }
     groups
@@ -1079,6 +1173,7 @@ fn create_composite_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     mode: usize,
+    mask: usize,
 ) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("composite"),
@@ -1089,7 +1184,7 @@ fn create_composite_pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    let constants = [("MODE", mode as f64)];
+    let constants = [("MODE", mode as f64), ("MASK", mask as f64)];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("composite"),
         layout: Some(&pipeline_layout),
@@ -1228,22 +1323,64 @@ mod tests {
     #[test]
     fn normal_runs_merge_and_other_modes_split_by_layer() {
         let (a, b) = (LayerId::new(), LayerId::new());
-        let draw = |layer, blend| StrokeDraw {
+        let masked = |layer, blend, mask| StrokeDraw {
             id: crate::MeshId::from(document::animation_core::StrokeId::new()),
             color: Rgba::WHITE,
             gradient: None,
             transform: Mat4::IDENTITY,
             layer: Some(layer),
             blend,
+            mask,
             brush: None,
+        };
+        let draw = |layer, blend| masked(layer, blend, MaskRole::None);
+        let group = |range, blend| Group {
+            range,
+            blend,
+            mask: None,
         };
         let n = BlendMode::Normal;
         let draws = [draw(a, n), draw(b, n), draw(b, n)];
-        assert_eq!(blend_groups(&draws), [(0..3, n)]);
+        assert_eq!(blend_groups(&draws), [group(0..3, n)]);
         let m = BlendMode::Multiply;
         let draws = [draw(a, m), draw(a, m), draw(b, m), draw(b, n), draw(a, n)];
-        assert_eq!(blend_groups(&draws), [(0..2, m), (2..3, m), (3..5, n)]);
+        assert_eq!(
+            blend_groups(&draws),
+            [group(0..2, m), group(2..3, m), group(3..5, n)]
+        );
         assert_eq!(blend_groups(&[]), []);
+
+        // A masked layer is its own group and takes the mask draws after it.
+        let (c, k) = (LayerId::new(), LayerId::new());
+        let hidden = MaskRole::Masked { inverted: true };
+        let draws = [
+            draw(a, n),
+            masked(b, n, hidden),
+            masked(b, n, hidden),
+            masked(k, n, MaskRole::Mask),
+            masked(k, n, MaskRole::Mask),
+            masked(c, n, MaskRole::Masked { inverted: false }),
+            draw(a, n),
+            // A mask with nothing to hide is dropped.
+            masked(k, n, MaskRole::Mask),
+        ];
+        assert_eq!(
+            blend_groups(&draws),
+            [
+                group(0..1, n),
+                Group {
+                    range: 1..3,
+                    blend: n,
+                    mask: Some((true, 3..5)),
+                },
+                Group {
+                    range: 5..6,
+                    blend: n,
+                    mask: Some((false, 5..5)),
+                },
+                group(6..7, n),
+            ]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use animation_core::{FrameIndex, Rgba, Vec2};
 use document::drawing::{DrawingContent, Fill, FillShape, Gradient, VectorDrawing};
-use document::scene::BlendMode;
+use document::scene::{BlendMode, MaskMode};
 use document::timeline::Keyframe;
 use document::{CanvasAnchor, CanvasSize, Document};
 use renderer::{DrawListBuilder, OffscreenFrame, OffscreenRenderer, headless_device};
@@ -353,6 +353,67 @@ fn blend_modes_match_their_formulas() {
             close(right, [alone[0], alone[1], alone[2], 255]),
             "{mode:?} over transparent: {right:?} != {alone:?}"
         );
+    }
+}
+
+#[test]
+fn a_mask_layer_hides_the_layer_below() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut offscreen = OffscreenRenderer::new(&device);
+    let red = [255, 0, 0, 255];
+    let none = [0, 0, 0, 0];
+    // Red over the whole canvas, masked by a blue left half.
+    for (mode, left, right) in [
+        (MaskMode::Normal, red, none),
+        (MaskMode::Inverted, none, red),
+    ] {
+        let mut doc = Document::new(
+            "T",
+            CanvasSize {
+                width: 20,
+                height: 10,
+            },
+        );
+        for (fill, mask) in [
+            (
+                rect_fill(Vec2::ZERO, Vec2::new(20.0, 10.0), Rgba::rgb(1.0, 0.0, 0.0)),
+                None,
+            ),
+            (
+                rect_fill(Vec2::ZERO, Vec2::new(10.0, 10.0), Rgba::rgb(0.0, 0.0, 1.0)),
+                Some(mode),
+            ),
+        ] {
+            let layer = doc.add_layer("L");
+            let mut drawing = VectorDrawing::new();
+            drawing.push_fill(fill);
+            let id = doc.add_drawing(DrawingContent::Vector(drawing));
+            doc.track_mut(layer)
+                .unwrap()
+                .set_key(FrameIndex(0), Keyframe::Drawing(id));
+            doc.layer_mut(layer).unwrap().mask = mask;
+        }
+        let mut builder = DrawListBuilder::new(&device, offscreen.stroke_cache_mut());
+        builder.render_list(&doc.evaluate(FrameIndex(0)));
+        let draws = builder.finish();
+        let pixels = offscreen
+            .render(
+                &device,
+                &queue,
+                &OffscreenFrame {
+                    canvas_size: (20, 10),
+                    scale: 1.0,
+                    background: None,
+                    strokes: &draws,
+                },
+            )
+            .unwrap();
+        let (l, r) = (pixel(&pixels, 5, 5), pixel(&pixels, 15, 5));
+        assert!(close(l, left), "{mode:?} left: {l:?} != {left:?}");
+        assert!(close(r, right), "{mode:?} right: {r:?} != {right:?}");
     }
 }
 
