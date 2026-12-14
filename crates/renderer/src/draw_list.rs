@@ -50,6 +50,7 @@ pub struct DrawListBuilder<'a> {
     layer: Option<LayerId>,
     blend: BlendMode,
     mask: MaskRole,
+    tint: Option<Rgba>,
     assets: Option<&'a BTreeMap<AssetId, Asset>>,
     /// Brushes not (yet) in the library, e.g. a built-in brush whose first
     /// stroke is being drawn.
@@ -66,6 +67,7 @@ impl<'a> DrawListBuilder<'a> {
             layer: None,
             blend: BlendMode::Normal,
             mask: MaskRole::None,
+            tint: None,
             assets: None,
             extra_brushes: Vec::new(),
         }
@@ -94,9 +96,21 @@ impl<'a> DrawListBuilder<'a> {
         self.mask = mask;
     }
 
+    /// Draws added from now on take `tint`'s colour, their alpha times its
+    /// alpha, and no gradient; `None` (the initial state) keeps their own
+    /// colours. The editor's Show Mask overlay uses it.
+    pub fn set_tint(&mut self, tint: Option<Rgba>) {
+        self.tint = tint;
+    }
+
+    fn tinted(&self, color: Rgba) -> Rgba {
+        self.tint.map_or(color, |t| t.with_opacity(color.a))
+    }
+
     /// Adds a stroke drawn in `color` through `transform`: stamped with its
     /// brush if it has one in the library, otherwise as a solid mesh.
     pub fn stroke(&mut self, stroke: &Stroke, color: Rgba, transform: Mat4) {
+        let color = self.tinted(color);
         let brush = stroke.style.brush.and_then(|id| {
             let data = self
                 .assets
@@ -152,6 +166,8 @@ impl<'a> DrawListBuilder<'a> {
     /// Adds a fill drawn in `color` (blending into `gradient`, if any)
     /// through `transform`.
     pub fn fill(&mut self, fill: &Fill, color: Rgba, gradient: Option<Gradient>, transform: Mat4) {
+        let color = self.tinted(color);
+        let gradient = gradient.filter(|_| self.tint.is_none());
         self.cache
             .ensure(self.device, fill.id, StrokeKey::of_fill(fill), || {
                 Some(tessellate_fill(fill))
@@ -175,7 +191,7 @@ impl<'a> DrawListBuilder<'a> {
         self.cache.ensure_image(self.device, image);
         self.draws.push(StrokeDraw {
             id: image.id.into(),
-            color: Rgba::WHITE.with_opacity(image.opacity * opacity),
+            color: self.tinted(Rgba::WHITE.with_opacity(image.opacity * opacity)),
             gradient: None,
             transform,
             layer: self.layer,

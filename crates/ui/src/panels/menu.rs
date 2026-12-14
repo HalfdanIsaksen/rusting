@@ -244,6 +244,14 @@ pub fn bar(ui: &mut egui::Ui, session: &mut Session) {
             }
             ui.separator();
             ui.checkbox(&mut session.onion.enabled, "Onion skin");
+            let on_mask = session
+                .state
+                .active_layer
+                .and_then(|id| session.document.layers().get(id))
+                .is_some_and(|l| l.mask.is_some());
+            ui.add_enabled(on_mask, egui::Checkbox::new(&mut session.show_mask, "Show Mask"))
+                .on_hover_text("Draw the active mask layer's shape, tinted, over the canvas")
+                .on_disabled_hover_text("Select a mask layer first");
             let mut preview = session.preview.is_open();
             if ui.checkbox(&mut preview, "Preview").changed() {
                 session.preview.set_open(preview);

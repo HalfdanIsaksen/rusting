@@ -18,4 +18,5 @@ Animators want to show a layer only inside a shape (a character seen through a w
 - One mask hides one layer. Masking several layers means grouping their art on one layer (or in an object) first. A mask over a group could come later.
 - Onion skin leaves mask layers out, since their art is never shown.
 - While drawing the first stroke on an empty mask layer, the live preview shows the stroke unmasked until it is released.
+- **Show Mask** (editor only, a session setting, not saved): since a mask's artwork is never shown, the editor can draw the active mask layer's paint again on top of the canvas, unmasked and tinted with a translucent colour (`MASK_TINT`, `DrawListBuilder::set_tint`), live previews included. This follows Photoshop's mask overlay (`\`) and Clip Studio Paint's Show Mask Area, rather than Animate's "unlock the mask to see its art and lose the masking", so the masked result and the mask's shape show together. Toggled from the mask layer's icon or View → Show Mask.
 - Older builds must refuse v15 files, or they would draw the mask's artwork.
