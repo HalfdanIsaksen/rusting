@@ -42,5 +42,7 @@ pub use panels::{
 };
 pub use playback::{Playback, PlaybackEvent};
 pub use preview::Preview;
-pub use session::{DiscardAction, ExportKind, Request, Session, StartMenu, ViewSettings};
+pub use session::{
+    DiscardAction, ExportKind, RECENT_FILES_LIMIT, Request, Session, StartMenu, ViewSettings,
+};
 pub use tools::{EraserMode, FillStyle, ToolController};

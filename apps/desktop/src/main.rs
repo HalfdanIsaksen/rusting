@@ -14,6 +14,7 @@ mod import;
 mod layout_file;
 mod open_files;
 mod pen;
+mod recent_files;
 mod shell;
 mod update_check;
 
@@ -132,6 +133,7 @@ impl App {
         if let Some(path) = &layout_path {
             layout_file::load(&mut session, path);
         }
+        session.recent_files = recent_files::load();
         if !open.is_some_and(|path| session.open_path(path)) {
             session.show_start_menu(ui::StartMenu::new(Default::default(), false));
         }
@@ -909,6 +911,7 @@ impl ApplicationHandler for App {
         if let (Some(path), Some(_)) = (&self.layout_path, &self.window) {
             layout_file::save(&mut self.shell.session, path);
         }
+        recent_files::save(&self.shell.session.recent_files);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
