@@ -456,6 +456,15 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
         Sense::click_and_drag(),
     );
     let rect = Rect::from_min_size(full.min, vec2(count as f32 * cell, height));
+    // The ruler sticks to the top of the scrolled view; rows scroll under it.
+    let viewport = ui.clip_rect();
+    let ruler_top = viewport.top().max(full.top());
+    let ruler = Rect::from_x_y_ranges(viewport.x_range(), ruler_top..=ruler_top + RULER_HEIGHT);
+    let row_of = |y: f32| {
+        (y >= ruler.bottom())
+            .then(|| row_at(rows, y - rect.top()))
+            .flatten()
+    };
 
     // Zoom with Cmd/Ctrl+scroll or pinch.
     if response.hovered() {
@@ -475,7 +484,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
     };
     // The key under `pos`, if its layer can be edited.
     let movable_key = |pos: Pos2| {
-        let layer = row_at(rows, pos.y - rect.top())?;
+        let layer = row_of(pos.y)?;
         let frame = frame_at(pos.x);
         let unlocked = session.document.layers().is_editable(layer);
         let keyed = session.document.track(layer)?.key_at(frame).is_some();
@@ -485,7 +494,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
     // The audio clip under `pos`, if its layer can be edited: the layer and
     // the clip's start.
     let movable_clip = |pos: Pos2| {
-        let layer = row_at(rows, pos.y - rect.top())?;
+        let layer = row_of(pos.y)?;
         let clip = session.document.layers().get(layer)?.audio_clip()?;
         let range = session.document.clip_range(clip)?;
         let unlocked = session.document.layers().is_editable(layer);
@@ -500,7 +509,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
     let selected_layers = session.selected_layers();
     let in_selection = |pos: Pos2| {
         selection.is_some_and(|r| r.contains(frame_at(pos.x)))
-            && row_at(rows, pos.y - rect.top()).is_some_and(|l| selected_layers.contains(&l))
+            && row_of(pos.y).is_some_and(|l| selected_layers.contains(&l))
     };
     let shift = ui.input(|i| i.modifiers.shift);
     let selection_drag_id = ui.scope_id().with("selection_drag");
@@ -579,7 +588,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
     // rename it, right-click for more.
     let tags = session.document.tags.clone();
     let tag_under = |pos: Pos2| {
-        (pos.y - rect.top() < TAG_HEIGHT)
+        (pos.y - ruler_top < TAG_HEIGHT)
             .then(|| tags.iter().rposition(|t| t.range.contains(frame_at(pos.x))))
             .flatten()
     };
@@ -599,7 +608,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
     if response.secondary_clicked() {
         let pos = response.interact_pointer_pos();
         let tag = pos.and_then(tag_under);
-        let cell = pos.and_then(|p| Some((row_at(rows, p.y - rect.top())?, frame_at(p.x))));
+        let cell = pos.and_then(|p| Some((row_of(p.y)?, frame_at(p.x))));
         ui.data_mut(|d| {
             d.insert_temp(menu_tag_id, tag);
             d.insert_temp(menu_key_id, right_clicked_key);
@@ -723,7 +732,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
         let frame = frame_at(pos.x);
         let in_ruler = ui
             .input(|i| i.pointer.press_origin())
-            .is_some_and(|o| o.y - rect.top() < RULER_HEIGHT);
+            .is_some_and(|o| o.y - ruler_top < RULER_HEIGHT);
         let pressed = ui.input(|i| i.pointer.primary_pressed());
         if session.playback.is_playing() {
             session.playback.pause();
@@ -737,25 +746,25 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
         } else if pressed && shift {
             // Shift+click: a block from the playhead and active layer.
             session.select_frames_to(frame);
-            if let Some(row) = row_at(rows, pos.y - rect.top()) {
+            if let Some(row) = row_of(pos.y) {
                 session.select_layer_range(row);
             }
         } else if pressed && in_selection(pos) {
             // Maybe the start of a selection move; a click clears it below.
-            if let Some(row) = row_at(rows, pos.y - rect.top()) {
+            if let Some(row) = row_of(pos.y) {
                 session.set_active_layer(row);
             }
         } else if pressed {
             session.clear_frame_selection();
             session.set_frame(frame);
-            if let Some(row) = row_at(rows, pos.y - rect.top()) {
+            if let Some(row) = row_of(pos.y) {
                 session.select_layer(row);
             }
         } else if response.dragged() {
             // Dragging selects a block: frames from the playhead and layers
             // from the active one (where the drag started) to the pointer.
             session.select_frames_to(frame);
-            if let Some(row) = row_at(rows, pos.y - rect.top()) {
+            if let Some(row) = row_of(pos.y) {
                 session.select_layer_range(row);
             }
         }
@@ -772,7 +781,11 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
         session.clear_frame_selection();
     }
 
-    paint_frames(ui, session, rows, rect, cell, count);
+    ui.set_clip_rect(Rect::from_x_y_ranges(
+        viewport.x_range(),
+        ruler.bottom()..=viewport.bottom(),
+    ));
+    paint_frames(ui, session, rows, rect, ruler, cell, count);
     sound_drop(ui, session, &response, rect, cell, frame_at);
     if response.dragged()
         && let Some((layer, from)) = dragged_key
@@ -806,7 +819,7 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
 
     // An object dragged from the library: outline the cell it would land
     // on, and place it there on release (ADR-018).
-    let cell_at = |pos: Pos2| Some((row_at(rows, pos.y - rect.top())?, frame_at(pos.x)));
+    let cell_at = |pos: Pos2| Some((row_of(pos.y)?, frame_at(pos.x)));
     let pointer = ui.input(|i| i.pointer.latest_pos());
     if let Some(drag) = response.dnd_release_payload::<ObjectDrag>() {
         if let Some((layer, frame)) = pointer.and_then(cell_at) {
@@ -838,7 +851,8 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
         );
     }
 
-    length_handle(ui, session, full, rect, cell, length_id);
+    ui.set_clip_rect(viewport);
+    length_handle(ui, session, full, rect, ruler_top, cell, length_id);
 
     // Keep the playhead in view when it moves (playback, stepping).
     let current = session.current_frame();
@@ -876,6 +890,7 @@ fn length_handle(
     session: &mut Session,
     full: Rect,
     rect: Rect,
+    ruler_top: f32,
     cell: f32,
     length_id: egui::Id,
 ) {
@@ -946,12 +961,12 @@ fn length_handle(
             Color32::from_rgb(230, 70, 60).gamma_multiply(0.25)
         };
         painter.rect_filled(
-            Rect::from_x_y_ranges(span, full.top() + RULER_HEIGHT..=full.bottom()),
+            Rect::from_x_y_ranges(span, ruler_top + RULER_HEIGHT..=full.bottom()),
             0.0,
             tint,
         );
         painter.text(
-            Pos2::new(x + 4.0, full.top() + TAG_HEIGHT + NUMBERS_HEIGHT * 0.5),
+            Pos2::new(x + 4.0, ruler_top + TAG_HEIGHT + NUMBERS_HEIGHT * 0.5),
             egui::Align2::LEFT_CENTER,
             format!("{length} frames"),
             egui::FontId::proportional(10.0),
@@ -965,7 +980,7 @@ fn length_handle(
     );
     // A grip in the ruler so the handle is easy to find.
     let grip = Rect::from_center_size(
-        Pos2::new(x + 3.0, full.top() + TAG_HEIGHT + NUMBERS_HEIGHT * 0.5),
+        Pos2::new(x + 3.0, ruler_top + TAG_HEIGHT + NUMBERS_HEIGHT * 0.5),
         vec2(6.0, NUMBERS_HEIGHT - 6.0),
     );
     painter.rect_filled(grip, 2.0, color);
@@ -1161,8 +1176,19 @@ fn paint_key_drop(
     );
 }
 
-fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell: f32, count: u32) {
+/// Rows in `rect` (clipped by the ui below the ruler), the ruler in `ruler`.
+fn paint_frames(
+    ui: &egui::Ui,
+    session: &Session,
+    rows: &[Row],
+    rect: Rect,
+    ruler: Rect,
+    cell: f32,
+    count: u32,
+) {
     let painter = ui.painter_at(rect);
+    let mut ruler_painter = painter.clone();
+    ruler_painter.set_clip_rect(ruler);
     let visuals = ui.visuals();
     let doc = &session.document;
     let current = session.current_frame();
@@ -1174,9 +1200,12 @@ fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell
     let faint = Stroke::new(line.width, line.color.gamma_multiply(0.45));
 
     painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
-    let ruler = Rect::from_min_size(rect.min, vec2(rect.width(), RULER_HEIGHT));
-    painter.rect_filled(ruler, 0.0, visuals.faint_bg_color);
-    let numbers_y = rect.top() + TAG_HEIGHT + NUMBERS_HEIGHT * 0.5;
+    ruler_painter.rect_filled(
+        Rect::from_x_y_ranges(rect.x_range(), ruler.y_range()),
+        0.0,
+        visuals.faint_bg_color,
+    );
+    let numbers_y = ruler.top() + TAG_HEIGHT + NUMBERS_HEIGHT * 0.5;
 
     // Tags, later ones on top.
     for tag in &doc.tags {
@@ -1184,9 +1213,9 @@ fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell
         if span.start() >= span.end() {
             continue;
         }
-        let bar = Rect::from_x_y_ranges(span, rect.top() + 2.0..=rect.top() + TAG_HEIGHT - 1.0);
-        painter.rect_filled(bar, 3.0, visuals.selection.bg_fill.gamma_multiply(0.6));
-        painter.rect_stroke(
+        let bar = Rect::from_x_y_ranges(span, ruler.top() + 2.0..=ruler.top() + TAG_HEIGHT - 1.0);
+        ruler_painter.rect_filled(bar, 3.0, visuals.selection.bg_fill.gamma_multiply(0.6));
+        ruler_painter.rect_stroke(
             bar,
             3.0,
             Stroke::new(1.0, visuals.selection.stroke.color),
@@ -1197,7 +1226,9 @@ fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell
             egui::FontId::proportional(10.0),
             visuals.strong_text_color(),
         );
-        ui.painter_at(bar.shrink2(vec2(3.0, 0.0))).galley(
+        let mut tag_painter = ruler_painter.clone();
+        tag_painter.set_clip_rect(ruler.intersect(bar.shrink2(vec2(3.0, 0.0))));
+        tag_painter.galley(
             Pos2::new(bar.left() + 4.0, bar.center().y - text.size().y * 0.5),
             text,
             visuals.strong_text_color(),
@@ -1226,7 +1257,7 @@ fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell
             painter.vline(x, rect.top() + RULER_HEIGHT..=rect.bottom(), faint);
         }
         if n == 1 || n % label_every == 0 {
-            painter.text(
+            ruler_painter.text(
                 Pos2::new(x + 2.0, numbers_y),
                 egui::Align2::LEFT_CENTER,
                 n.to_string(),
@@ -1380,11 +1411,8 @@ fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell
     if let Some(sel) = session.frame_selection() {
         let span = col_x(sel.start.0)..=col_x(sel.end.0.min(count));
         // Mark the frames in the ruler, and the block on each selected row.
-        painter.rect_filled(
-            Rect::from_x_y_ranges(
-                span.clone(),
-                rect.top() + TAG_HEIGHT..=rect.top() + RULER_HEIGHT,
-            ),
+        ruler_painter.rect_filled(
+            Rect::from_x_y_ranges(span.clone(), ruler.top() + TAG_HEIGHT..=ruler.bottom()),
             0.0,
             accent.gamma_multiply(0.25),
         );
@@ -1410,15 +1438,21 @@ fn paint_frames(ui: &egui::Ui, session: &Session, rows: &[Row], rect: Rect, cell
         Stroke::new(1.0, playhead.gamma_multiply(0.6)),
         StrokeKind::Inside,
     );
-    painter.rect_filled(
+    ruler_painter.rect_stroke(
+        Rect::from_x_y_ranges(x0..=x0 + cell, ruler.y_range()),
+        0.0,
+        Stroke::new(1.0, playhead.gamma_multiply(0.6)),
+        StrokeKind::Inside,
+    );
+    ruler_painter.rect_filled(
         Rect::from_x_y_ranges(
             x0..=x0 + cell.max(18.0),
-            rect.top() + TAG_HEIGHT..=rect.top() + RULER_HEIGHT,
+            ruler.top() + TAG_HEIGHT..=ruler.bottom(),
         ),
         2.0,
         playhead,
     );
-    painter.text(
+    ruler_painter.text(
         Pos2::new(x0 + 2.0, numbers_y),
         egui::Align2::LEFT_CENTER,
         current.display_number().to_string(),
@@ -1514,7 +1548,7 @@ mod tests {
                 let rect = Rect::from_min_size(Pos2::ZERO, vec2(count * 10.0, 200.0));
                 let full = rect.with_max_x(rect.right() + LENGTH_HANDLE);
                 let id = ui.scope_id().with("len");
-                length_handle(ui, &mut s, full, rect, 10.0, id);
+                length_handle(ui, &mut s, full, rect, full.top(), 10.0, id);
             })
             .drop_without_applying_deltas();
         }
