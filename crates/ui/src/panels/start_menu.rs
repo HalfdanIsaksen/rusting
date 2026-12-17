@@ -11,7 +11,7 @@ use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Vec2, vec2}
 /// Size of a template card, in points.
 const CARD_SIZE: Vec2 = vec2(150.0, 118.0);
 /// Template cards per row.
-const CARDS_PER_ROW: usize = 3;
+const CARDS_PER_ROW: usize = 2;
 
 /// Draws the start menu over the whole window.
 pub fn show(ui: &mut egui::Ui, session: &mut Session) {
@@ -26,8 +26,11 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session) {
         )
     });
 
+    // Cloned so the form can list them while the start menu is borrowed.
+    let recent_files = session.recent_files.clone();
     let mut create = false;
     let mut open_clicked = false;
+    let mut open_recent = None;
     let mut cancel = false;
     egui::CentralPanel::default().show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -56,8 +59,9 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session) {
                 ui.add_space(32.0);
                 ui.vertical(|ui| {
                     ui.set_width(300.0);
-                    let actions = form(ui, menu);
+                    let actions = form(ui, menu, &recent_files);
                     create = actions.create;
+                    open_recent = actions.open_recent;
                     open_clicked = actions.open;
                     cancel = actions.cancel;
                 });
@@ -82,6 +86,8 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session) {
         if create {
             // Invalid settings stay in the form, which explains the problem.
             let _ = session.create_from_start_menu();
+        } else if let Some(path) = open_recent {
+            session.perform(DiscardAction::OpenFile(path));
         } else if open_clicked {
             // Any unsaved changes were already confirmed by File → New.
             session.perform(DiscardAction::Open);
@@ -219,11 +225,18 @@ fn card(ui: &mut egui::Ui, template: Option<&Template>, selected: bool) -> egui:
 struct FormActions {
     create: bool,
     open: bool,
+    /// A project clicked in the recent list.
+    open_recent: Option<std::path::PathBuf>,
     cancel: bool,
 }
 
-/// Name, size, rate and length fields, and the Create / Open / Cancel buttons.
-fn form(ui: &mut egui::Ui, menu: &mut crate::session::StartMenu) -> FormActions {
+/// Name, size, rate and length fields, the Create / Open / Cancel buttons,
+/// and the recently opened projects.
+fn form(
+    ui: &mut egui::Ui,
+    menu: &mut crate::session::StartMenu,
+    recent_files: &[std::path::PathBuf],
+) -> FormActions {
     let mut actions = FormActions::default();
     let s = &mut menu.settings;
     let focus_name = &mut menu.focus_name;
@@ -313,5 +326,20 @@ fn form(ui: &mut egui::Ui, menu: &mut crate::session::StartMenu) -> FormActions 
             actions.cancel = true;
         }
     });
+    if !recent_files.is_empty() {
+        ui.add_space(20.0);
+        ui.strong("Recent");
+        ui.add_space(4.0);
+        for path in recent_files {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            if ui
+                .link(name.to_string_lossy())
+                .on_hover_text(path.display().to_string())
+                .clicked()
+            {
+                actions.open_recent = Some(path.clone());
+            }
+        }
+    }
     actions
 }
