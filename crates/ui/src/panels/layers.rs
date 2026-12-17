@@ -85,14 +85,16 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
     let (rect, _) = ui.allocate_exact_size(vec2(COLUMN_WIDTH, height), Sense::hover());
     let visuals = ui.visuals().clone();
     let line = visuals.widgets.noninteractive.bg_stroke;
-    let painter = ui.painter_at(rect);
-    let header = Rect::from_min_size(rect.min, vec2(COLUMN_WIDTH, RULER_HEIGHT));
-    painter.rect_filled(header, 0.0, visuals.faint_bg_color);
-    painter.rect_filled(
-        Rect::from_x_y_ranges(rect.x_range(), header.bottom()..=rect.bottom()),
-        0.0,
-        visuals.panel_fill,
+    // The header sticks to the top of the scrolled view; rows scroll under
+    // it, clipped so they neither show nor take clicks there.
+    let viewport = ui.clip_rect();
+    let header = Rect::from_min_size(
+        Pos2::new(rect.left(), viewport.top().max(rect.top())),
+        vec2(COLUMN_WIDTH, RULER_HEIGHT),
     );
+    let header_painter = ui.painter_at(header);
+    header_painter.rect_filled(header, 0.0, visuals.faint_bg_color);
+    header_painter.hline(rect.x_range(), header.bottom() - 0.5, line);
 
     let mut commands: Vec<Box<dyn Command>> = Vec::new();
     let mut action = None;
@@ -102,6 +104,16 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
         header.bottom() - NUMBERS_HEIGHT..=header.bottom(),
     );
     header_controls(ui, session, rows, controls, &mut commands, &mut action);
+    ui.set_clip_rect(Rect::from_x_y_ranges(
+        viewport.x_range(),
+        header.bottom()..=viewport.bottom(),
+    ));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        Rect::from_x_y_ranges(rect.x_range(), header.bottom()..=rect.bottom()),
+        0.0,
+        visuals.panel_fill,
+    );
 
     let rename_id = ui.scope_id().with("layer_renaming");
     let mut renaming: Renaming = ui.data(|d| d.get_temp(rename_id)).unwrap_or_default();
@@ -124,7 +136,7 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
     let mut fold = None;
     // "Convert to Object" from a layer's context menu, and the layer.
     let mut convert = None;
-    let rows_top = header.bottom();
+    let rows_top = rect.top() + RULER_HEIGHT;
     for (i, row) in rows.iter().enumerate() {
         let top = rows_top + i as f32 * ROW_HEIGHT;
         let row_rect =
@@ -485,7 +497,6 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
         painter.vline(blend_rect.left(), row_rect.y_range(), line);
         painter.hline(rect.x_range(), row_rect.bottom(), line);
     }
-    painter.hline(rect.x_range(), header.bottom(), line);
     painter.vline(rect.right() - 0.5, rect.y_range(), line);
 
     // Where a dragged row will land; indented when it goes into a group.
@@ -511,6 +522,7 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
         }
     }
 
+    ui.set_clip_rect(viewport);
     ui.data_mut(|d| d.insert_temp(rename_id, renaming));
     if let Some(g) = fold
         && !session.timeline.collapsed_groups.remove(&g)
