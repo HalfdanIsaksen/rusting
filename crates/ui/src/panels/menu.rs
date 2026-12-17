@@ -94,6 +94,24 @@ pub fn bar(ui: &mut egui::Ui, session: &mut Session) {
             if ui.add(item(ui, "Open…", &shortcuts::OPEN)).clicked() {
                 session.request(DiscardAction::Open);
             }
+            ui.add_enabled_ui(!session.recent_files.is_empty(), |ui| {
+                ui.menu_button("Open Recent", |ui| {
+                    let mut chosen = None;
+                    for path in &session.recent_files {
+                        let name = path.file_name().unwrap_or(path.as_os_str());
+                        if ui
+                            .button(name.to_string_lossy())
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            chosen = Some(path.clone());
+                        }
+                    }
+                    if let Some(path) = chosen {
+                        session.request(DiscardAction::OpenFile(path));
+                    }
+                });
+            });
             ui.separator();
             if ui.add(item(ui, "Save", &shortcuts::SAVE)).clicked() {
                 session.save();

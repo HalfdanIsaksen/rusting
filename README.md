@@ -78,7 +78,7 @@ One line per feature. The full guide is in the [docs](https://rusting-animation.
 - **Objects and motion tweens**: turn frames into a reusable object with its own animation, and tween it between keys. [Docs](https://rusting-animation.org/docs/objects)
 - **Library**: every imported picture and sound, the project's brushes and objects. [Docs](https://rusting-animation.org/docs/library)
 - **Panels and preview**: dockable panels, a View menu to show or hide them, and a floating preview window. [Docs](https://rusting-animation.org/docs/view-menu)
-- **Files and export**: versioned `.rusting` files, undo/redo, PNG/JPEG import, and export to PNG/JPEG, image sequences, MP4/MOV, GIF and sprite sheets. [Docs](https://rusting-animation.org/docs/files-and-export)
+- **Files and export**: versioned `.rusting` files, File → Open Recent, undo/redo, PNG/JPEG import, and export to PNG/JPEG, image sequences, MP4/MOV, GIF and sprite sheets. [Docs](https://rusting-animation.org/docs/files-and-export)
 - **Keyboard shortcuts**: listed in the Help menu. [Docs](https://rusting-animation.org/docs/keyboard-shortcuts)
 - **Update check**: at most once a day at launch, Rusting asks GitHub for a newer release, sending nothing but the app version. Turn it off in the dialog or with `RUSTING_NO_UPDATE_CHECK=1`.
 - **Look**: the website's warm brown and orange colours, following the system's light or dark setting.

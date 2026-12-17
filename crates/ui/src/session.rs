@@ -219,6 +219,9 @@ impl ResizeCanvasDialog {
     }
 }
 
+/// How many projects File → Open Recent lists.
+pub const RECENT_FILES_LIMIT: usize = 5;
+
 /// The open project and everything the editor does to it.
 #[derive(Debug)]
 pub struct Session {
@@ -230,6 +233,9 @@ pub struct Session {
     pub state: EditorState,
     /// Where the document was loaded from or last saved to.
     pub path: Option<PathBuf>,
+    /// File → Open Recent: the last opened projects, newest first, at most
+    /// [`RECENT_FILES_LIMIT`]. The host loads and saves it between launches.
+    pub recent_files: Vec<PathBuf>,
     /// Playback clock.
     pub playback: Playback,
     /// Onion-skin settings.
@@ -299,6 +305,7 @@ impl Session {
             history: History::new(),
             state,
             path,
+            recent_files: Vec::new(),
             playback,
             onion: OnionSkin::default(),
             show_mask: false,
@@ -933,6 +940,9 @@ impl Session {
             Ok((document, report)) => {
                 self.replace_document(document, Some(path.to_path_buf()));
                 self.start_menu = None;
+                self.recent_files.retain(|p| p != path);
+                self.recent_files.insert(0, path.to_path_buf());
+                self.recent_files.truncate(RECENT_FILES_LIMIT);
                 if report.is_clean() {
                     self.set_status(format!("Opened {}", path.display()));
                 } else {
@@ -1635,6 +1645,24 @@ mod tests {
         other.show_start_menu(StartMenu::new(NewDocumentSettings::default(), false));
         assert!(other.open_path(&saved));
         assert!(other.start_menu().is_none());
+    }
+
+    #[test]
+    fn opened_files_are_remembered_newest_first_without_duplicates() {
+        let mut s = Session::new();
+        let paths: Vec<PathBuf> = (0..7)
+            .map(|i| {
+                let path = temp_path(&format!("recent-{i}"));
+                assert!(s.save_to(&path));
+                s.path.clone().unwrap()
+            })
+            .collect();
+        for path in &paths {
+            assert!(s.open_path(path));
+        }
+        assert!(s.open_path(&paths[3]));
+        assert!(!s.open_path(&temp_path("recent-missing.rusting")));
+        assert_eq!(s.recent_files, [3, 6, 5, 4, 2].map(|i| paths[i].clone()));
     }
 
     #[test]
