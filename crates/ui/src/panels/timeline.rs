@@ -348,6 +348,8 @@ pub(super) struct Row {
     pub(super) collapsed: bool,
     /// Whether it is an audio layer (ADR-020).
     pub(super) audio: bool,
+    /// Whether it is an adjustment layer (ADR-028).
+    pub(super) adjustment: bool,
     /// Layers only: the layer's mask mode, if it is a mask (ADR-027).
     pub(super) mask: Option<MaskMode>,
     /// Layers only: whether it can be a mask, being a drawing layer over
@@ -386,6 +388,7 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
                 group: Some(g.id),
                 collapsed: collapsed.contains(&g.id),
                 audio: false,
+                adjustment: false,
                 mask: None,
                 can_mask: false,
             });
@@ -405,6 +408,7 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
             group: l.group,
             collapsed: false,
             audio: l.is_audio(),
+            adjustment: l.effects().is_some(),
             mask: l.mask,
             can_mask: l.kind.is_drawing()
                 && stack
@@ -829,8 +833,10 @@ fn frames(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], height: f32) {
         && let Some((layer, frame)) = pointer.and_then(cell_at)
         && let Some(i) = rows.iter().position(|r| r.layer() == Some(layer))
     {
-        // Objects can't go on an audio layer (ADR-020).
-        let editable = session.document.layers().is_editable(layer) && !rows[i].audio;
+        // Objects only go on drawing layers.
+        let layers = session.document.layers();
+        let editable =
+            layers.is_editable(layer) && layers.get(layer).is_some_and(|l| l.kind.is_drawing());
         ui.ctx().set_cursor_icon(if editable {
             egui::CursorIcon::Copy
         } else {
@@ -1297,6 +1303,15 @@ fn paint_frames(
                 (first, last),
                 alpha,
             );
+            continue;
+        }
+        if row.adjustment {
+            // It works on every frame.
+            let bar = Rect::from_min_max(
+                Pos2::new(col_x(0), top + 4.0),
+                Pos2::new(col_x(count), top + ROW_HEIGHT - 4.0),
+            );
+            painter.rect_filled(bar, 3.0, accent.gamma_multiply(0.25 * alpha));
             continue;
         }
         let Some(track) = doc.track(id) else {

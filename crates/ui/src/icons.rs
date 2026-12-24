@@ -548,6 +548,18 @@ pub fn mask(painter: &Painter, rect: Rect, color: Color32, inverted: bool) {
     ));
 }
 
+/// Two sliders (an adjustment layer, ADR-028).
+pub fn sliders(painter: &Painter, rect: Rect, color: Color32) {
+    let at = |x: f32, y: f32| rect.min + rect.size() * egui::vec2(x, y);
+    for (y, knob) in [(0.32, 0.65), (0.68, 0.35)] {
+        painter.line_segment(
+            [at(0.1, y), at(0.9, y)],
+            Stroke::new(line_width(rect), color),
+        );
+        painter.circle_filled(at(knob, y), rect.width() * 0.13, color);
+    }
+}
+
 /// A folder (a layer group).
 pub fn folder(painter: &Painter, rect: Rect, color: Color32) {
     outline(

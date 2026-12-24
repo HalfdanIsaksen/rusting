@@ -1,5 +1,6 @@
 //! The egui panels around the canvas.
 
+mod adjustment;
 mod brush_editor;
 mod dialogs;
 pub mod dock;

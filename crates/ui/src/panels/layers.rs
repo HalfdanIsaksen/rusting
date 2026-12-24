@@ -78,6 +78,7 @@ enum Action {
 enum NewLayer {
     Drawing,
     Mask,
+    Adjustment,
 }
 
 /// What a click on a row's name selects.
@@ -200,7 +201,9 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             commands.push(Box::new(command.in_gesture(gesture)));
         }
 
-        if let RowKind::Layer(id) = row.kind {
+        if let RowKind::Layer(id) = row.kind
+            && !row.adjustment
+        {
             let mut blend = row.blend;
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(blend_rect.shrink2(vec2(3.0, 1.0))),
@@ -319,7 +322,7 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             name_rect.min.x = mask_rect.right() + 2.0;
         }
 
-        if row.audio {
+        if row.audio || row.adjustment {
             let speaker_rect = Rect::from_center_size(
                 Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
                 vec2(ICON_SIZE, ICON_SIZE),
@@ -329,7 +332,11 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             } else {
                 visuals.text_color().gamma_multiply(0.4)
             };
-            icons::speaker(&painter, speaker_rect, color);
+            if row.audio {
+                icons::speaker(&painter, speaker_rect, color);
+            } else {
+                icons::sliders(&painter, speaker_rect, color);
+            }
             name_rect.min.x = speaker_rect.right() + 2.0;
         }
 
@@ -405,14 +412,17 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             }
             if let RowKind::Layer(id) = row.kind {
                 response.context_menu(|ui| {
-                    // Objects hold no sound (ADR-020).
+                    // Objects hold no sound or effects (ADR-020, ADR-028).
                     if ui
-                        .add_enabled(!row.audio, egui::Button::new("Convert to Object"))
+                        .add_enabled(
+                            !row.audio && !row.adjustment,
+                            egui::Button::new("Convert to Object"),
+                        )
                         .on_hover_text(
                             "Turn the selected layers (and the selected frames, or all \
                              frames) into an object in the Library",
                         )
-                        .on_disabled_hover_text("Audio layers can't go inside an object")
+                        .on_disabled_hover_text("Only drawing layers can go inside an object")
                         .clicked()
                     {
                         convert = Some(id);
@@ -727,6 +737,12 @@ fn header_controls(
                 "Mask Layer",
                 "Its paint decides where the active layer shows; its own artwork is not shown",
             ),
+            (
+                NewLayer::Adjustment,
+                true,
+                "Adjustment Layer",
+                "Holds effects that change everything below it",
+            ),
         ] {
             if ui
                 .add_enabled(enabled, egui::Button::new(label))
@@ -923,9 +939,14 @@ fn add_layer(session: &mut Session, above: Option<usize>, kind: NewLayer) {
     let base = match kind {
         NewLayer::Drawing => "Layer",
         NewLayer::Mask => "Mask",
+        NewLayer::Adjustment => "Adjustment",
     };
     let name = unique_name(base, layers.iter().map(|l| l.name.as_str()));
-    let add = AddLayer::new(name);
+    let add = if kind == NewLayer::Adjustment {
+        AddLayer::adjustment(name)
+    } else {
+        AddLayer::new(name)
+    };
     let id = add.layer_id();
     let top = layers.len();
     let group = above
@@ -1197,6 +1218,21 @@ mod tests {
         assert_eq!(layers.mask_target(mask).map(|l| l.id), Some(art));
         s.undo();
         assert_eq!(s.document.layers().len(), 1);
+    }
+
+    #[test]
+    fn an_adjustment_layer_goes_above_the_active_one() {
+        let mut s = Session::new();
+        add_layer(&mut s, Some(0), NewLayer::Drawing);
+        add_layer(&mut s, Some(0), NewLayer::Adjustment);
+        let layers = s.document.layers();
+        let names: Vec<_> = layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Layer 1", "Adjustment 1", "Layer 2"]);
+        let active = layers.get(s.state.active_layer.unwrap()).unwrap();
+        assert_eq!(active.effects(), Some(&[][..]));
+        assert!(s.draw_block_reason().unwrap().contains("adjustment layer"));
+        s.undo();
+        assert_eq!(s.document.layers().len(), 2);
     }
 
     /// Runs the timeline grid headless for one pass with `events`.
