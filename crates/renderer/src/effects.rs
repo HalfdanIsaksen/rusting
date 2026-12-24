@@ -11,17 +11,32 @@ const EFFECTS_WGSL: &str = include_str!("../../../assets/shaders/effects.wgsl");
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Number of floats in `Params` in `effects.wgsl`.
 const PARAMS: usize = 12;
+/// Blurs wider than this many pixels (standard deviation) run on a smaller
+/// picture instead, so their cost doesn't grow with their size.
+const MAX_SIGMA: f32 = 5.0;
+/// Most times a picture is halved for a blur.
+const MAX_LEVELS: u32 = 8;
 
 /// The part of the render target the canvas covers, for effects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Area {
     /// Texture coordinates of the first and last whole pixel centres.
     rect: [f32; 4],
+    /// The canvas's pixels as a scissor rectangle.
+    scissor: (u32, u32, u32, u32),
+    /// Pixels per canvas unit.
+    scale: f32,
 }
 
 impl Area {
-    /// The area of a canvas covering `min..max` pixels of a target.
-    pub fn new(min: Vec2, max: Vec2, size: (u32, u32)) -> Self {
+    /// The area of a canvas `scale` pixels per unit large, covering
+    /// `min..max` pixels of a target. `scissor` is every pixel it touches.
+    pub fn new(
+        (min, max): (Vec2, Vec2),
+        size: (u32, u32),
+        scissor: (u32, u32, u32, u32),
+        scale: f32,
+    ) -> Self {
         let size = Vec2::new(size.0 as f32, size.1 as f32);
         // Pixels the canvas only partly covers would spread their
         // half-transparent edge, so only whole ones count.
@@ -30,6 +45,16 @@ impl Area {
         let (lo, hi) = (lo / size, hi / size);
         Self {
             rect: [lo.x, lo.y, hi.x, hi.y],
+            scissor,
+            scale,
+        }
+    }
+
+    /// The same target, sampled everywhere.
+    fn whole(self) -> Self {
+        Self {
+            rect: [0.0, 0.0, 1.0, 1.0],
+            ..self
         }
     }
 }
@@ -44,6 +69,11 @@ pub(crate) struct Effects {
     mix: wgpu::RenderPipeline,
     /// Effects read one and write the other in turn.
     work: [wgpu::TextureView; 2],
+    copy: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+    /// Two textures to blur in, made the first time something blurs. Each
+    /// has a view per level, every level half the size of the one before.
+    levels: Option<[Vec<wgpu::TextureView>; 2]>,
 }
 
 impl Effects {
@@ -118,6 +148,9 @@ impl Effects {
             size,
             color: pipeline("fs_color", WORK_FORMAT),
             mix: pipeline("fs_mix", CANVAS_RENDER_FORMAT),
+            copy: pipeline("fs_copy", WORK_FORMAT),
+            blur: pipeline("fs_blur", WORK_FORMAT),
+            levels: None,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("effects"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -125,7 +158,7 @@ impl Effects {
                 ..Default::default()
             }),
             layout,
-            work: work_textures(device, size),
+            work: [(); 2].map(|()| texture_levels(device, size, 1).remove(0)),
         }
     }
 
@@ -133,7 +166,8 @@ impl Effects {
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         if self.size != size {
             self.size = size;
-            self.work = work_textures(device, size);
+            self.work = [(); 2].map(|()| texture_levels(device, size, 1).remove(0));
+            self.levels = None;
         }
     }
 
@@ -141,7 +175,7 @@ impl Effects {
     /// `target`.
     #[allow(clippy::too_many_arguments)]
     pub fn adjust(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         area: Area,
@@ -150,11 +184,15 @@ impl Effects {
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
+        if effects.iter().any(|e| e.enabled && blurs(&e.kind)) {
+            self.prepare_blur(device);
+        }
+        let this = &*self;
         let mut current = source;
         let mut next = 0;
         for effect in effects.iter().filter(|e| e.enabled) {
-            let into = &self.work[next];
-            let color = |values: &[f32]| (&self.color, params(area, values));
+            let into = &this.work[next];
+            let color = |values: &[f32]| (&this.color, params(area, values));
             let (pipeline, params) = match effect.kind {
                 EffectKind::BrightnessContrast {
                     brightness,
@@ -168,21 +206,67 @@ impl Effects {
                 EffectKind::Tint { color: c, amount } => {
                     color(&[2.0, amount, 0.0, 0.0, c.r, c.g, c.b])
                 }
-                EffectKind::GaussianBlur { .. } | EffectKind::Bloom { .. } => continue,
+                EffectKind::GaussianBlur { radius } => {
+                    let blurred = this.blurred(device, encoder, area, radius, current);
+                    let params = params(area.whole(), &[]);
+                    this.pass(device, encoder, &this.copy, params, [blurred, source], into);
+                    current = into;
+                    next = 1 - next;
+                    continue;
+                }
+                EffectKind::Bloom { .. } => continue,
             };
-            self.pass(device, encoder, pipeline, params, [current, source], into);
+            this.pass(device, encoder, pipeline, params, [current, source], into);
             current = into;
             next = 1 - next;
         }
         let params = params(area, &[opacity]);
-        self.pass(
-            device,
-            encoder,
-            &self.mix,
-            params,
-            [current, source],
-            target,
-        );
+        // Outside the canvas the picture stays empty.
+        let within = Some(area.scissor);
+        let textures = [current, source];
+        this.pass_within(device, encoder, &this.mix, params, textures, target, within);
+    }
+
+    fn prepare_blur(&mut self, device: &wgpu::Device) {
+        let size = self.size;
+        self.levels.get_or_insert_with(|| {
+            let count = (size.0.min(size.1).ilog2() + 1).min(MAX_LEVELS);
+            [(); 2].map(|()| texture_levels(device, size, count))
+        });
+    }
+
+    /// `source` blurred by `radius` canvas units, as a texture that may be
+    /// smaller than the target. It is valid until the next blur.
+    fn blurred<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        area: Area,
+        radius: f32,
+        source: &'a wgpu::TextureView,
+    ) -> &'a wgpu::TextureView {
+        let Some([a, b]) = &self.levels else {
+            return source;
+        };
+        let (level, sigma) = blur_level(radius * area.scale * 0.5, a.len());
+        // The first pass reads past the canvas as its edge pixels, which
+        // fills the rest of the textures with them.
+        let (mut from, mut read) = (source, area);
+        for half in &a[1..=level] {
+            let params = params(read, &[]);
+            self.pass(device, encoder, &self.copy, params, [from, source], half);
+            (from, read) = (half, area.whole());
+        }
+        let size = |n: u32| (n >> level).max(1) as f32;
+        for (into, step) in [
+            (&b[level], [1.0 / size(self.size.0), 0.0]),
+            (&a[level], [0.0, 1.0 / size(self.size.1)]),
+        ] {
+            let params = params(read, &[step[0], step[1], sigma]);
+            self.pass(device, encoder, &self.blur, params, [from, source], into);
+            (from, read) = (into, area.whole());
+        }
+        from
     }
 
     /// Records one full-screen pass into `target`.
@@ -194,6 +278,22 @@ impl Effects {
         params: [f32; PARAMS],
         textures: [&wgpu::TextureView; 2],
         target: &wgpu::TextureView,
+    ) {
+        self.pass_within(device, encoder, pipeline, params, textures, target, None);
+    }
+
+    /// [`Self::pass`] drawing only inside `scissor`; the rest of `target`
+    /// is cleared.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_within(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        params: [f32; PARAMS],
+        textures: [&wgpu::TextureView; 2],
+        target: &wgpu::TextureView,
+        scissor: Option<(u32, u32, u32, u32)>,
     ) {
         let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
         // Every pass of a frame needs its own values until the frame is
@@ -241,10 +341,20 @@ impl Effects {
             })],
             ..Default::default()
         });
+        if let Some((x, y, width, height)) = scissor {
+            pass.set_scissor_rect(x, y, width, height);
+        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+fn blurs(kind: &EffectKind) -> bool {
+    matches!(
+        kind,
+        EffectKind::GaussianBlur { .. } | EffectKind::Bloom { .. }
+    )
 }
 
 /// `Params` with `values` in `a` and `b`, the rest zero.
@@ -255,24 +365,66 @@ fn params(area: Area, values: &[f32]) -> [f32; PARAMS] {
     all
 }
 
-fn work_textures(device: &wgpu::Device, (width, height): (u32, u32)) -> [wgpu::TextureView; 2] {
-    [(); 2].map(|()| {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("effects-work"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: WORK_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+/// How many times to halve a picture before blurring it by `sigma` pixels,
+/// with at most `levels` sizes to use, and the standard deviation left.
+fn blur_level(sigma: f32, levels: usize) -> (usize, f32) {
+    let left = |level: usize| {
+        if level == 0 {
+            return sigma;
+        }
+        // Halving and enlarging again blur a little themselves: together by
+        // a variance of about a quarter pixel of the smallest picture.
+        let smaller = sigma / (1u32 << level) as f32;
+        (smaller * smaller - 0.25).max(0.0).sqrt()
+    };
+    let level = (0..levels)
+        .find(|&l| left(l) <= MAX_SIGMA)
+        .unwrap_or(levels - 1);
+    (level, left(level))
+}
+
+/// A view of each of a new texture's `levels` sizes.
+fn texture_levels(
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    levels: u32,
+) -> Vec<wgpu::TextureView> {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("effects-work"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: WORK_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    (0..levels)
+        .map(|level| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
             })
-            .create_view(&wgpu::TextureViewDescriptor::default())
-    })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_blurs_run_on_smaller_pictures() {
+        assert_eq!(blur_level(3.0, 8), (0, 3.0));
+        let (level, sigma) = blur_level(40.0, 8);
+        assert_eq!(level, 3);
+        assert!(sigma > 4.9 && sigma <= MAX_SIGMA);
+        // A tiny target has few sizes to use.
+        assert_eq!(blur_level(40.0, 1), (0, 40.0));
+    }
 }

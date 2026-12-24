@@ -681,11 +681,13 @@ impl CanvasRenderer {
             let group = match step {
                 Step::Group(group) => group,
                 Step::Adjust(adjustment) => {
-                    if let Some(effects) = &self.effects {
+                    if let (Some(effects), Some(scissor)) = (&mut self.effects, scissor) {
+                        let scale = (rect_max.x - rect_min.x) / viewport.canvas_size.x.max(1.0);
+                        let size = (width, height);
                         effects.adjust(
                             device,
                             encoder,
-                            Area::new(rect_min, rect_max, (width, height)),
+                            Area::new((rect_min, rect_max), size, scissor, scale),
                             &adjustment.effects,
                             adjustment.opacity,
                             &canvases[current],

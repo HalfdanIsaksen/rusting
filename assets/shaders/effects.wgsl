@@ -81,3 +81,33 @@ fn fs_mix(in: Varying) -> @location(0) vec4<f32> {
     let after = textureSampleLevel(source, samp, in.uv, 0.0);
     return mix(before, after, params.a.x);
 }
+
+// Reads `source` inside the canvas; outside it, its nearest edge pixel.
+fn canvas_sample(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(source, samp, clamp(uv, params.rect.xy, params.rect.zw), 0.0);
+}
+
+// Copies `source`, also from and to textures of another size: a bilinear
+// sample halves a picture exactly, and enlarges a blurred one smoothly.
+@fragment
+fn fs_copy(in: Varying) -> @location(0) vec4<f32> {
+    return canvas_sample(in.uv);
+}
+
+// One direction of a Gaussian blur. `a.xy` is the step between pixels and
+// `a.z` the standard deviation in pixels.
+@fragment
+fn fs_blur(in: Varying) -> @location(0) vec4<f32> {
+    let sigma = max(params.a.z, 0.01);
+    let reach = min(i32(ceil(sigma * 3.0)), 64);
+    var sum = canvas_sample(in.uv);
+    var total = 1.0;
+    for (var i = 1; i <= reach; i++) {
+        let x = f32(i);
+        let weight = exp(-0.5 * x * x / (sigma * sigma));
+        let offset = params.a.xy * x;
+        sum += (canvas_sample(in.uv + offset) + canvas_sample(in.uv - offset)) * weight;
+        total += 2.0 * weight;
+    }
+    return sum / total;
+}

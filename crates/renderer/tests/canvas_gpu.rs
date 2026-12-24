@@ -301,6 +301,17 @@ fn adjustments_leave_the_workspace_and_checkerboard_alone() {
     }
     // The background colour is part of the picture; the workspace is not.
     let red = Some(Rgba::rgb(1.0, 0.0, 0.0));
+    let blur = renderer::Adjustment {
+        at: 0,
+        opacity: 1.0,
+        effects: vec![Effect::new(EffectKind::GaussianBlur { radius: 20.0 })],
+    };
+    let (sharp, blurred) = (render(red, Vec::new()), render(red, vec![blur]));
+    let same = sharp.iter().zip(&blurred).all(|(a, b)| close(*a, *b));
+    assert!(
+        same,
+        "blurring one flat colour changes nothing, up to its edge"
+    );
     let adjusted = render(red, vec![white(0)]);
     assert!(close(adjusted[50 * 200 + 100], [255; 4]));
     assert!(close(adjusted[5 * 200 + 5], plain[5 * 200 + 5]));

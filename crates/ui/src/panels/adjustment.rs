@@ -83,12 +83,10 @@ pub(super) fn panel(ui: &mut egui::Ui, session: &mut Session, layer: LayerId) {
         }
         ui.separator();
         ui.menu_button("Add Effect", |ui| {
-            for kind in EffectKind::ALL.into_iter().filter(|k| {
-                !matches!(
-                    k,
-                    EffectKind::GaussianBlur { .. } | EffectKind::Bloom { .. }
-                )
-            }) {
+            for kind in EffectKind::ALL
+                .into_iter()
+                .filter(|k| !matches!(k, EffectKind::Bloom { .. }))
+            {
                 if ui.button(kind.label()).clicked() {
                     effects.push(Effect::new(kind));
                     ui.close();

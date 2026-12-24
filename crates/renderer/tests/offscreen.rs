@@ -618,3 +618,76 @@ fn an_adjustment_changes_the_background_colour() {
     let pixels = render((&device, &queue), &doc, 1.0, red);
     assert!(close(pixel(&pixels, 5, 5), [0, 255, 0, 255]));
 }
+
+/// How much of a Gaussian blur of standard deviation `sigma` around `x`
+/// lies left of 0.
+fn left_of_zero(x: f32, sigma: f32) -> f32 {
+    let weight = |t: f32| (-0.5 * t * t).exp();
+    let steps: Vec<f32> = (-4000..4000).map(|i| i as f32 / 1000.0).collect();
+    let all: f32 = steps.iter().map(|&t| weight(t)).sum();
+    let left: f32 = steps
+        .iter()
+        .filter(|&&t| x + t * sigma < 0.0)
+        .map(|&t| weight(t))
+        .sum();
+    left / all
+}
+
+#[test]
+fn gaussian_blur_follows_its_curve_at_every_scale() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    for (radius, scale) in [
+        (4.0, 1.0),
+        (4.0, 2.0),
+        (30.0, 1.0),
+        (30.0, 2.0),
+        (90.0, 1.0),
+    ] {
+        // White left half on black.
+        let mut doc = blank(400, 60);
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::ZERO, Vec2::new(200.0, 60.0), Rgba::WHITE),
+        );
+        add_adjustment(&mut doc, 1.0, &[EffectKind::GaussianBlur { radius }]);
+        let pixels = render((&device, &queue), &doc, scale, Some(Rgba::BLACK));
+        for x in (100..300).step_by(7) {
+            let at = pixel(&pixels, (x as f32 * scale) as u32, (30.0 * scale) as u32);
+            let center = ((x as f32 * scale).floor() + 0.5) / scale - 200.0;
+            // Compare linear light: sRGB bytes exaggerate dark differences.
+            let linear = (f32::from(at[0]) / 255.0).powf(2.2);
+            let expected = left_of_zero(center, radius / 2.0);
+            assert!(
+                (linear - expected).abs() < 0.015,
+                "radius {radius} at {scale}x, x {x}: {linear} != {expected}"
+            );
+        }
+        // No dark or transparent rim where the picture meets the edge.
+        for (x, y) in [(0, 0), (0, pixels.height - 1)] {
+            let corner = pixel(&pixels, x, y);
+            let expected = left_of_zero(-200.0, radius / 2.0);
+            assert!(expected > 0.99);
+            assert!(close(corner, [255; 4]), "radius {radius}: {corner:?}");
+        }
+    }
+}
+
+#[test]
+fn blur_spreads_transparency_without_darkening() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut doc = blank(80, 40);
+    let red = Rgba::rgb(1.0, 0.0, 0.0);
+    add_fill(&mut doc, rect_fill(Vec2::ZERO, Vec2::new(40.0, 40.0), red));
+    let blur = EffectKind::GaussianBlur { radius: 10.0 };
+    add_adjustment(&mut doc, 1.0, &[blur, blur]);
+    let pixels = render((&device, &queue), &doc, 1.0, None);
+    let edge = pixel(&pixels, 40, 20);
+    assert!((115..=135).contains(&edge[3]), "{edge:?}");
+    assert!(edge[0] > 250 && edge[1] < 5, "still pure red: {edge:?}");
+}
