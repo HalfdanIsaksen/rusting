@@ -72,7 +72,7 @@ One line per feature. The full guide is in the [docs](https://rusting-animation.
 - **Pen pressure**: thinner, lighter lines where the pen presses lighter (Windows and macOS). [Docs](https://rusting-animation.org/docs/drawing-tools)
 - **Canvas**: pan, zoom, fit, and resize the canvas from an anchor. [Docs](https://rusting-animation.org/docs/canvas)
 - **Timeline**: frame-by-frame keys with stepped exposure, insert, delete, duplicate, move, copy, paste and reverse frames, set the animation length, onion skin and playback. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
-- **Layers**: show/hide, lock, opacity, reorder, layer groups and layer masks. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
+- **Layers**: add drawing and mask layers from the **+** menu, show/hide, lock, opacity, reorder, layer groups and layer masks. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
 - **Audio layers**: import MP3 or WAV and play it in sync with the animation. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
 - **Frame tags**: name ranges of frames such as "walk" or "jump"; playback loops the tag. [Docs](https://rusting-animation.org/docs/frame-tags)
 - **Objects and motion tweens**: turn frames into a reusable object with its own animation, and tween it between keys. [Docs](https://rusting-animation.org/docs/objects)
