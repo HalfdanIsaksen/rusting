@@ -1,6 +1,6 @@
 //! Layers and the layer stack.
 
-use crate::effects::Effect;
+use crate::effects::{Effect, LayerStyle};
 use animation_core::{AssetId, FrameIndex, GroupId, LayerId, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +168,9 @@ pub struct Layer {
     /// Makes this a mask over the layer directly below (ADR-027).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<MaskMode>,
+    /// Shadows, glows and so on added to a drawing layer (ADR-028).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<LayerStyle>,
 }
 
 impl Layer {
@@ -184,6 +187,7 @@ impl Layer {
             group: None,
             kind: LayerKind::Drawing,
             mask: None,
+            styles: Vec::new(),
         }
     }
 

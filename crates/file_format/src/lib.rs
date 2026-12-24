@@ -40,7 +40,7 @@ use animation_core::{
     AssetId, DrawingId, FillId, FrameIndex, GroupId, ImageId, LayerId, StrokeId, SymbolId,
 };
 use document::Document;
-use document::scene::Effect;
+use document::scene::Param;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -100,9 +100,10 @@ use std::path::{Path, PathBuf};
 ///   a mask over the layer directly below (absent means an ordinary layer;
 ///   ADR-027). v14 files need no migration. Older builds must reject these
 ///   files: they would draw the mask's artwork instead of hiding with it.
-/// - 16: layers may have a `kind` of `{"Adjustment": [effects]}` (ADR-028).
-///   v15 files need no migration. Older builds must reject these files: they
-///   would fail on the unknown layer kind.
+/// - 16: layers may have a `kind` of `{"Adjustment": [effects]}` and a list
+///   of `styles` (absent means none; ADR-028). v15 files need no migration.
+///   Older builds must reject these files: they would fail on the unknown
+///   layer kind, or drop the styles.
 pub const FORMAT_VERSION: u32 = 16;
 
 /// File extension for project files (without the dot).
@@ -271,6 +272,16 @@ pub enum ValidationError {
         layer: LayerId,
         /// Its name.
         name: String,
+    },
+    /// A layer has the same layer style twice.
+    #[error("layer \"{name}\" ({layer}) has {style} more than once")]
+    RepeatedStyle {
+        /// The layer.
+        layer: LayerId,
+        /// Its name.
+        name: String,
+        /// The style.
+        style: &'static str,
     },
     /// An object (symbol) holds an audio or adjustment layer. Objects only
     /// hold drawing layers.
@@ -695,11 +706,9 @@ fn unit(v: f32) -> bool {
     (0.0..=1.0).contains(&v)
 }
 
-/// Checks an adjustment layer effect's settings (ADR-028).
-fn check_effect(layer: &str, effect: &Effect) -> Result<(), ValidationError> {
-    let mut kind = effect.kind;
-    let label = kind.label();
-    for p in kind.params() {
+/// Checks the settings of an effect or layer style called `label` (ADR-028).
+fn check_settings(layer: &str, label: &str, params: Vec<Param<'_>>) -> Result<(), ValidationError> {
+    for p in params {
         check_range(
             || format!("layer \"{layer}\" {label} {}", p.label.to_lowercase()),
             *p.value,
@@ -707,15 +716,22 @@ fn check_effect(layer: &str, effect: &Effect) -> Result<(), ValidationError> {
             "in the setting's range",
         )?;
     }
-    if let Some(color) = kind.color_mut() {
-        for v in color.to_array() {
-            check_range(
-                || format!("layer \"{layer}\" {label} colour"),
-                v,
-                unit(v),
-                "0..=1",
-            )?;
-        }
+    Ok(())
+}
+
+/// Checks the colour of an effect or layer style called `label`.
+fn check_setting_color(
+    layer: &str,
+    label: &str,
+    color: animation_core::Rgba,
+) -> Result<(), ValidationError> {
+    for v in color.to_array() {
+        check_range(
+            || format!("layer \"{layer}\" {label} colour"),
+            v,
+            unit(v),
+            "0..=1",
+        )?;
     }
     Ok(())
 }
@@ -826,7 +842,31 @@ pub fn validate(doc: &Document) -> Result<(), ValidationError> {
             });
         }
         for effect in layer.effects().into_iter().flatten() {
-            check_effect(&layer.name, effect)?;
+            let mut kind = effect.kind;
+            let label = kind.label();
+            check_settings(&layer.name, label, kind.params())?;
+            if let Some(color) = kind.color_mut() {
+                check_setting_color(&layer.name, label, *color)?;
+            }
+        }
+    }
+
+    for layer in doc.layers().iter() {
+        for (i, style) in layer.styles.iter().enumerate() {
+            let mut kind = style.kind;
+            let label = kind.label();
+            check_settings(&layer.name, label, kind.params())?;
+            check_setting_color(&layer.name, label, *kind.color_mut())?;
+            if layer.styles[..i]
+                .iter()
+                .any(|s| s.kind.is_same_style(&style.kind))
+            {
+                return Err(ValidationError::RepeatedStyle {
+                    layer: layer.id,
+                    name: layer.name.clone(),
+                    style: label,
+                });
+            }
         }
     }
 
@@ -1644,7 +1684,7 @@ mod tests {
 
     #[test]
     fn adjustment_layers_roundtrip_and_bad_ones_are_rejected() {
-        use document::scene::{EffectKind, Layer};
+        use document::scene::{Effect, EffectKind, Layer};
         let mut doc = sample();
         let mut layer = Layer::adjustment("Look");
         let id = layer.id;
@@ -1667,6 +1707,30 @@ mod tests {
         assert!(matches!(
             validate(&doc),
             Err(ValidationError::LayerHasKeys { layer, .. }) if layer == id
+        ));
+    }
+
+    #[test]
+    fn layer_styles_roundtrip_and_bad_ones_are_rejected() {
+        use document::scene::{LayerStyle, StyleKind};
+        let mut doc = sample();
+        let id = doc.layers().iter().next().unwrap().id;
+        assert!(!to_string(&doc).unwrap().contains("styles"));
+        doc.layer_mut(id).unwrap().styles = StyleKind::ALL.map(LayerStyle::new).to_vec();
+        let text = to_string(&doc).unwrap();
+        assert_eq!(from_str(&text).unwrap(), doc);
+        assert!(from_str_with_report(&text).unwrap().1.is_clean());
+
+        let bad = edit_json(&doc, |j| {
+            j["document"]["layers"]["layers"][0]["styles"][0]["kind"]["DropShadow"]["size"] =
+                (-1.0).into();
+        });
+        assert!(matches!(invalid(&bad), ValidationError::OutOfRange { .. }));
+        let styles = &mut doc.layer_mut(id).unwrap().styles;
+        styles.push(styles[0]);
+        assert!(matches!(
+            validate(&doc),
+            Err(ValidationError::RepeatedStyle { layer, .. }) if layer == id
         ));
     }
 

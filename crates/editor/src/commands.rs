@@ -17,7 +17,7 @@ mod symbols;
 pub use assets::{AddAsset, RemoveAsset, RenameAsset, SetBrush};
 pub use audio::{AddAudioLayer, SetAudioClip};
 pub use canvas::ResizeCanvas;
-pub use effects::SetAdjustment;
+pub use effects::{SetAdjustment, SetLayerStyles};
 pub use fill::{AddFill, RemoveFill, ReplaceFill};
 pub use frames::{DuplicateFrame, InsertFrames, MoveFrames, RemoveFrames};
 pub use groups::{GroupLayers, MoveGroup, SetGroup, UngroupLayers};

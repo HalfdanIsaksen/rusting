@@ -1,11 +1,12 @@
-//! Changing an adjustment layer's effects (ADR-028). Adding one uses
+//! Changing an adjustment layer's effects and a drawing layer's styles
+//! (ADR-028). Adding one uses
 //! [`super::AddLayer::adjustment`]; everything else uses the ordinary layer
 //! commands.
 
 use crate::{Command, CommandError};
 use animation_core::LayerId;
 use document::Document;
-use document::scene::Effect;
+use document::scene::{Effect, LayerStyle, valid_styles};
 
 /// Replaces an adjustment layer's effect list. Refused on locked layers.
 ///
@@ -58,6 +59,72 @@ impl Command for SetAdjustment {
         if !self.effects.iter().all(|e| e.kind.is_valid()) {
             return Err(CommandError::InvalidValue(
                 "an effect setting is out of range",
+            ));
+        }
+        self.swap(doc)
+    }
+
+    fn undo(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        self.swap(doc)
+    }
+
+    fn merge(&mut self, next: &dyn Command) -> bool {
+        // Both hold the values from before they ran; ours are the older ones.
+        (next as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|next| {
+                self.gesture.is_some() && next.gesture == self.gesture && next.layer == self.layer
+            })
+    }
+}
+
+/// Replaces a drawing layer's styles. Refused on locked layers.
+///
+/// Commands made with [`SetLayerStyles::in_gesture`] for the same layer and
+/// gesture merge in the history, so one slider drag undoes as one step.
+#[derive(Debug)]
+pub struct SetLayerStyles {
+    layer: LayerId,
+    /// The new styles; after `apply`, the old ones.
+    styles: Vec<LayerStyle>,
+    gesture: Option<u64>,
+}
+
+impl SetLayerStyles {
+    /// Creates the command.
+    pub fn new(layer: LayerId, styles: Vec<LayerStyle>) -> Self {
+        Self {
+            layer,
+            styles,
+            gesture: None,
+        }
+    }
+
+    /// Marks the command as one value of the drag or edit `gesture`.
+    pub fn in_gesture(mut self, gesture: u64) -> Self {
+        self.gesture = Some(gesture);
+        self
+    }
+
+    fn swap(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        let layer = doc
+            .layer_mut(self.layer)
+            .ok_or(CommandError::LayerNotFound)?;
+        std::mem::swap(&mut layer.styles, &mut self.styles);
+        Ok(())
+    }
+}
+
+impl Command for SetLayerStyles {
+    fn label(&self) -> &str {
+        "Change Layer Styles"
+    }
+
+    fn apply(&mut self, doc: &mut Document) -> Result<(), CommandError> {
+        super::editable_layer(doc, self.layer)?;
+        if !valid_styles(&self.styles) {
+            return Err(CommandError::InvalidValue(
+                "a layer style setting is out of range",
             ));
         }
         self.swap(doc)
@@ -139,6 +206,40 @@ mod tests {
         );
         SetLayerLocked::new(id, true).apply(&mut d).unwrap();
         assert_eq!(run(&mut d, id, 1.0), Err(CommandError::LayerLocked));
+    }
+
+    #[test]
+    fn styles_undo_in_one_step_and_only_go_on_drawing_layers() {
+        use document::scene::StyleKind;
+        let (mut d, mut h, art, id) = sample();
+        let before = d.clone();
+        let steps = h.undo_len();
+        for kind in [StyleKind::ALL[0], StyleKind::ALL[1]] {
+            let set = SetLayerStyles::new(art, vec![LayerStyle::new(kind)]).in_gesture(3);
+            h.execute(&mut d, Box::new(set)).unwrap();
+        }
+        assert_eq!(h.undo_len(), steps + 1);
+        let after = d.clone();
+        h.undo(&mut d).unwrap();
+        assert_eq!(d, before);
+        h.redo(&mut d).unwrap();
+        assert_eq!(d, after);
+
+        let shadow = LayerStyle::new(StyleKind::ALL[0]);
+        let run = |d: &mut Document, layer, styles| SetLayerStyles::new(layer, styles).apply(d);
+        assert!(matches!(
+            run(&mut d, art, vec![shadow, shadow]),
+            Err(CommandError::InvalidValue(_))
+        ));
+        assert_eq!(
+            run(&mut d, id, vec![shadow]),
+            Err(CommandError::AdjustmentLayer)
+        );
+        SetLayerLocked::new(art, true).apply(&mut d).unwrap();
+        assert_eq!(
+            run(&mut d, art, vec![shadow]),
+            Err(CommandError::LayerLocked)
+        );
     }
 
     #[test]

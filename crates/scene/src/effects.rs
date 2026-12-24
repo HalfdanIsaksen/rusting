@@ -1,4 +1,5 @@
-//! The effects an adjustment layer holds (ADR-028).
+//! The effects an adjustment layer holds, and the styles of a drawing
+//! layer (ADR-028).
 
 use animation_core::Rgba;
 use serde::{Deserialize, Serialize};
@@ -202,9 +203,231 @@ impl Effect {
     }
 }
 
+/// A look added to a drawing layer, made from the shape of what it shows.
+///
+/// Angles are where the light comes from, in degrees counterclockwise from
+/// the right, so a shadow falls the other way.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum StyleKind {
+    /// A shadow behind the layer.
+    DropShadow {
+        /// Its colour (the alpha is not used).
+        color: Rgba,
+        /// `0.0..=1.0`.
+        opacity: f32,
+        /// Where the light comes from.
+        angle: f32,
+        /// How far the shadow is moved, in canvas units.
+        distance: f32,
+        /// How soft its edge is, in canvas units.
+        size: f32,
+        /// How much of `size` is solid instead of soft, `0.0..=1.0`.
+        spread: f32,
+    },
+    /// A shadow inside the layer's edge, as if it were cut out.
+    InnerShadow {
+        /// Its colour (the alpha is not used).
+        color: Rgba,
+        /// `0.0..=1.0`.
+        opacity: f32,
+        /// Where the light comes from.
+        angle: f32,
+        /// How far the shadow is moved, in canvas units.
+        distance: f32,
+        /// How soft its edge is, in canvas units.
+        size: f32,
+        /// How much of `size` is solid instead of soft, `0.0..=1.0`.
+        spread: f32,
+    },
+    /// Light around the layer.
+    OuterGlow {
+        /// Its colour (the alpha is not used).
+        color: Rgba,
+        /// `0.0..=1.0`.
+        opacity: f32,
+        /// How far it reaches, in canvas units.
+        size: f32,
+        /// How much of `size` is solid instead of soft, `0.0..=1.0`.
+        spread: f32,
+    },
+    /// Light along the inside of the layer's edge.
+    InnerGlow {
+        /// Its colour (the alpha is not used).
+        color: Rgba,
+        /// `0.0..=1.0`.
+        opacity: f32,
+        /// How far it reaches, in canvas units.
+        size: f32,
+        /// How much of `size` is solid instead of soft, `0.0..=1.0`.
+        spread: f32,
+    },
+    /// One colour painted over the layer.
+    ColorOverlay {
+        /// The colour (its alpha is not used).
+        color: Rgba,
+        /// `0.0..=1.0`.
+        opacity: f32,
+    },
+}
+
+impl StyleKind {
+    /// Every style with its starting values, in menu order.
+    pub const ALL: [Self; 5] = [
+        Self::DropShadow {
+            color: Rgba::BLACK,
+            opacity: 0.6,
+            angle: 120.0,
+            distance: 12.0,
+            size: 12.0,
+            spread: 0.0,
+        },
+        Self::InnerShadow {
+            color: Rgba::BLACK,
+            opacity: 0.6,
+            angle: 120.0,
+            distance: 8.0,
+            size: 10.0,
+            spread: 0.0,
+        },
+        Self::OuterGlow {
+            color: Rgba::rgb(1.0, 0.8, 0.3),
+            opacity: 0.8,
+            size: 24.0,
+            spread: 0.1,
+        },
+        Self::InnerGlow {
+            color: Rgba::rgb(1.0, 0.8, 0.3),
+            opacity: 0.8,
+            size: 16.0,
+            spread: 0.0,
+        },
+        Self::ColorOverlay {
+            color: Rgba::rgb(0.95, 0.4, 0.0),
+            opacity: 1.0,
+        },
+    ];
+
+    /// Name shown in the UI.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::DropShadow { .. } => "Drop Shadow",
+            Self::InnerShadow { .. } => "Inner Shadow",
+            Self::OuterGlow { .. } => "Outer Glow",
+            Self::InnerGlow { .. } => "Inner Glow",
+            Self::ColorOverlay { .. } => "Colour Overlay",
+        }
+    }
+
+    /// Whether `other` is the same style, whatever its settings.
+    pub fn is_same_style(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    /// The style's numbers.
+    pub fn params(&mut self) -> Vec<Param<'_>> {
+        use Unit::{Degrees, Percent, Pixels};
+        let opacity = |value| Param::new("Opacity", value, 0.0, 1.0, Percent);
+        let size = |value| Param::new("Size", value, 0.0, MAX_RADIUS, Pixels);
+        match self {
+            Self::DropShadow {
+                opacity: o,
+                angle,
+                distance,
+                size: s,
+                spread: solid,
+                ..
+            }
+            | Self::InnerShadow {
+                opacity: o,
+                angle,
+                distance,
+                size: s,
+                spread: solid,
+                ..
+            } => vec![
+                opacity(o),
+                Param::new("Angle", angle, -180.0, 180.0, Degrees),
+                Param::new("Distance", distance, 0.0, MAX_RADIUS, Pixels),
+                size(s),
+                Param::new("Spread", solid, 0.0, 1.0, Percent),
+            ],
+            Self::OuterGlow {
+                opacity: o,
+                size: s,
+                spread: solid,
+                ..
+            }
+            | Self::InnerGlow {
+                opacity: o,
+                size: s,
+                spread: solid,
+                ..
+            } => vec![
+                opacity(o),
+                size(s),
+                Param::new("Spread", solid, 0.0, 1.0, Percent),
+            ],
+            Self::ColorOverlay { opacity: o, .. } => vec![opacity(o)],
+        }
+    }
+
+    /// The style's colour.
+    pub fn color_mut(&mut self) -> &mut Rgba {
+        match self {
+            Self::DropShadow { color, .. }
+            | Self::InnerShadow { color, .. }
+            | Self::OuterGlow { color, .. }
+            | Self::InnerGlow { color, .. }
+            | Self::ColorOverlay { color, .. } => color,
+        }
+    }
+
+    /// Whether every value is in its range.
+    pub fn is_valid(mut self) -> bool {
+        self.params().iter().all(Param::is_valid) && valid_color(*self.color_mut())
+    }
+}
+
+/// One of a drawing layer's styles. A layer has each [`StyleKind`] at most
+/// once.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerStyle {
+    /// Switched-off styles keep their settings but don't show.
+    pub enabled: bool,
+    /// What it looks like.
+    pub kind: StyleKind,
+}
+
+impl LayerStyle {
+    /// A switched-on style.
+    pub fn new(kind: StyleKind) -> Self {
+        Self {
+            enabled: true,
+            kind,
+        }
+    }
+}
+
+/// Whether `styles` are valid and none is there twice.
+pub fn valid_styles(styles: &[LayerStyle]) -> bool {
+    styles.iter().enumerate().all(|(i, s)| {
+        s.kind.is_valid() && !styles[..i].iter().any(|t| t.kind.is_same_style(&s.kind))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styles_check_their_values_and_repeats() {
+        let all = StyleKind::ALL.map(LayerStyle::new);
+        assert!(valid_styles(&all));
+        assert!(!valid_styles(&[all[0], all[1], all[0]]));
+        let mut bad = all[0];
+        *bad.kind.params()[2].value = f32::NAN;
+        assert!(!valid_styles(&[bad]));
+    }
 
     #[test]
     fn starting_values_are_valid_and_bad_ones_are_not() {
