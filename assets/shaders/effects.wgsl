@@ -142,13 +142,22 @@ fn fs_shape(in: Varying) -> @location(0) vec4<f32> {
 
 // Adds one layer style in colour `b` to the layer so far (`original`), from
 // its blurred shape (`source`) moved by `c.xy`. `a` is the kind (0 behind
-// the layer, 1 inside its edge, 2 all over it), the opacity, and how much of
-// the soft edge is solid.
+// the layer, 1 inside its edge, 2 all over it, 3 a line around it), the
+// opacity, and how much of the soft edge is solid. For a line, `source` comes
+// from fs_flood and `a.z` is its width in pixels.
 @fragment
 fn fs_style(in: Varying) -> @location(0) vec4<f32> {
     let layer = textureSampleLevel(original, samp, in.uv, 0.0);
     let blurred = textureSampleLevel(source, samp, in.uv - params.c.xy, 0.0).a;
     let kind = u32(params.a.x);
+    if kind == 3u {
+        let near = textureLoad(source, vec2<i32>(in.position.xy), 0);
+        // The edge runs through the nearest pixel, as far along as it is
+        // covered. The line's own edge is one pixel soft.
+        let distance = length(near.xy) - (near.z - 0.5);
+        let line = near.w * saturate(params.a.z + 0.5 - distance) * params.a.y;
+        return layer + vec4<f32>(params.b.rgb, 1.0) * line * (1.0 - layer.a);
+    }
     // Full from where the blur falls to 2% (twice its deviation: the style's
     // size) when all of the edge is solid.
     let solid = params.a.z;
@@ -159,6 +168,48 @@ fn fs_style(in: Varying) -> @location(0) vec4<f32> {
         return layer + vec4<f32>(params.b.rgb, 1.0) * amount * (1.0 - layer.a);
     }
     return vec4<f32>(mix(layer.rgb, params.b.rgb * layer.a, amount), layer.a);
+}
+
+// Where a jump flood starts: pixels of the shape (`source`) inside the
+// canvas know the way to themselves. `xy` is the way to the nearest pixel of
+// the shape, `z` how covered that one is, and `w` is 0 if none is known.
+@fragment
+fn fs_seed(in: Varying) -> @location(0) vec4<f32> {
+    let coverage = textureLoad(source, vec2<i32>(in.position.xy), 0).a;
+    let margin = 0.5 / vec2<f32>(textureDimensions(source));
+    let inside = all(in.uv > params.rect.xy - margin) && all(in.uv < params.rect.zw + margin);
+    // shortcut: fainter paint than this gets no line, and paint that is see-through shows the line's colour behind it; revisit if soft brushes need outlines.
+    if !inside || coverage < 0.1 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(0.0, 0.0, coverage, 1.0);
+}
+
+// One step of a jump flood: takes over the nearest pixel known by the eight
+// neighbours `a.x` pixels away.
+@fragment
+fn fs_flood(in: Varying) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(in.position.xy);
+    let size = vec2<i32>(textureDimensions(source));
+    var best = vec4<f32>(0.0);
+    var nearest = 1e9;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let jump = vec2<i32>(x, y) * i32(params.a.x);
+            let place = at + jump;
+            if any(place < vec2<i32>(0)) || any(place >= size) {
+                continue;
+            }
+            let known = textureLoad(source, place, 0);
+            let way = known.xy + vec2<f32>(jump);
+            let distance = length(way) - known.z;
+            if known.w > 0.0 && distance < nearest {
+                nearest = distance;
+                best = vec4<f32>(way, known.zw);
+            }
+        }
+    }
+    return best;
 }
 
 // `source` times the opacity `a.x`.

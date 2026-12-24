@@ -79,6 +79,8 @@ pub(crate) struct Effects {
     shape: wgpu::RenderPipeline,
     style: wgpu::RenderPipeline,
     fade: wgpu::RenderPipeline,
+    seed: wgpu::RenderPipeline,
+    flood: wgpu::RenderPipeline,
     /// Two textures to blur in, made the first time something blurs. Each
     /// has a view per level, every level half the size of the one before.
     levels: Option<[Vec<wgpu::TextureView>; 2]>,
@@ -163,6 +165,8 @@ impl Effects {
             shape: pipeline("fs_shape", WORK_FORMAT),
             style: pipeline("fs_style", WORK_FORMAT),
             fade: pipeline("fs_fade", WORK_FORMAT),
+            seed: pipeline("fs_seed", WORK_FORMAT),
+            flood: pipeline("fs_flood", WORK_FORMAT),
             levels: None,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("effects"),
@@ -287,8 +291,12 @@ impl Effects {
                 continue;
             };
             let (values, size) = style_params(area, self.size, kind);
-            let blurred = self.blurred(device, encoder, area, size, shape);
-            let textures = [blurred, current];
+            let around = if let StyleKind::Stroke { size, .. } = kind {
+                self.distances(device, encoder, area, size, shape)
+            } else {
+                self.blurred(device, encoder, area, size, shape)
+            };
+            let textures = [around, current];
             let into = &self.work[next];
             self.pass(device, encoder, &self.style, values, textures, into);
             (current, next) = (into, 1 - next);
@@ -331,6 +339,35 @@ impl Effects {
             let params = params(read, &[step[0], step[1], sigma]);
             self.pass(device, encoder, &self.blur, params, [from, source], into);
             (from, read) = (into, area.whole());
+        }
+        from
+    }
+
+    /// For every pixel up to `reach` canvas units from `shape`, the way to
+    /// the nearest pixel of it (a jump flood; see `fs_flood`). It is valid
+    /// until the next blur.
+    fn distances<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        area: Area,
+        reach: f32,
+        shape: &'a wgpu::TextureView,
+    ) -> &'a wgpu::TextureView {
+        let Some([a, b]) = &self.levels else {
+            return shape;
+        };
+        let (mut from, mut into) = (&a[0], &b[0]);
+        let values = params(area, &[]);
+        self.pass(device, encoder, &self.seed, values, [shape, shape], from);
+        // Halving steps reach every distance; one more step of a pixel
+        // corrects most of the few pixels a jump flood gets wrong.
+        let first = ((reach * area.scale).ceil().max(1.0) as u32).next_power_of_two();
+        let steps = std::iter::successors(Some(first), |s| (*s > 1).then_some(s / 2));
+        for step in steps.chain([1]) {
+            let values = params(area, &[step as f32]);
+            self.pass(device, encoder, &self.flood, values, [from, shape], into);
+            (from, into) = (into, from);
         }
         from
     }
@@ -429,8 +466,9 @@ fn style_order(kind: &StyleKind) -> usize {
         StyleKind::ColorOverlay { .. } => 0,
         StyleKind::InnerGlow { .. } => 1,
         StyleKind::InnerShadow { .. } => 2,
-        StyleKind::OuterGlow { .. } => 3,
-        StyleKind::DropShadow { .. } => 4,
+        StyleKind::Stroke { .. } => 3,
+        StyleKind::OuterGlow { .. } => 4,
+        StyleKind::DropShadow { .. } => 5,
     }
 }
 
@@ -439,6 +477,7 @@ fn style_params(area: Area, size: (u32, u32), style: StyleKind) -> ([f32; PARAMS
     const BEHIND: f32 = 0.0;
     const INSIDE: f32 = 1.0;
     const OVER: f32 = 2.0;
+    const OUTLINE: f32 = 3.0;
     let (kind, color, opacity, blur, spread, (angle, distance)) = match style {
         StyleKind::DropShadow {
             color,
@@ -469,6 +508,12 @@ fn style_params(area: Area, size: (u32, u32), style: StyleKind) -> ([f32; PARAMS
             spread,
         } => (INSIDE, color, opacity, size, spread, (0.0, 0.0)),
         StyleKind::ColorOverlay { color, opacity } => (OVER, color, opacity, 0.0, 0.0, (0.0, 0.0)),
+        // Its width takes the place of the spread, in pixels.
+        StyleKind::Stroke {
+            color,
+            opacity,
+            size,
+        } => (OUTLINE, color, opacity, 0.0, size * area.scale, (0.0, 0.0)),
     };
     // Away from the light; y points down.
     let (sin, cos) = angle.to_radians().sin_cos();

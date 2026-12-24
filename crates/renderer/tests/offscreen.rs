@@ -874,3 +874,49 @@ fn glows_inner_shadow_and_overlay_stay_on_their_side_of_the_edge() {
     assert!(close(pixel(&pixels, 30, 20), [188, 0, 188, 255]));
     assert_eq!(pixel(&pixels, 60, 20), none);
 }
+
+#[test]
+fn a_stroke_outline_is_even_all_the_way_round() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (red, blue, none) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
+    let outline = |size| StyleKind::Stroke {
+        color: BLUE,
+        opacity: 1.0,
+        size,
+    };
+    for scale in [1.0, 3.0] {
+        let (doc, _) = styled_square(&[outline(6.0)]);
+        let pixels = render(gpu, &doc, scale, None);
+        let at = |x: f32, y: f32| pixel(&pixels, (x * scale) as u32, (y * scale) as u32);
+        assert!(close(at(20.5, 20.5), red), "{:?}", at(20.5, 20.5));
+        assert!(close(at(39.5, 10.5), red), "{:?}", at(39.5, 10.5));
+        for (x, y) in [(40.5, 20.5), (45.5, 20.5), (14.5, 20.5), (30.5, 35.5)] {
+            assert!(close(at(x, y), blue), "{scale}: {x},{y} {:?}", at(x, y));
+        }
+        for (x, y) in [(46.5, 20.5), (13.5, 20.5), (30.5, 36.5)] {
+            assert_eq!(at(x, y), none, "{scale}: {x},{y}");
+        }
+        // Corners are round: as wide on the diagonal as on the sides.
+        assert!(close(at(43.5, 33.5), blue), "{:?}", at(43.5, 33.5));
+        assert_eq!(at(45.5, 35.5), none, "{scale}");
+    }
+
+    // Artwork running off the canvas has no edge there, and only what is on
+    // the canvas is outlined.
+    let mut doc = blank(80, 40);
+    let layer = add_fill(
+        &mut doc,
+        rect_fill(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 60.0), RED),
+    );
+    doc.layer_mut(layer).unwrap().styles = vec![LayerStyle::new(outline(5.0))];
+    let pixels = render(gpu, &doc, 1.0, None);
+    for y in [0, 20, 39] {
+        assert!(close(pixel(&pixels, 0, y), red), "{y}");
+        assert!(close(pixel(&pixels, 24, y), blue), "{y}");
+        assert_eq!(pixel(&pixels, 26, y), none, "{y}");
+    }
+}

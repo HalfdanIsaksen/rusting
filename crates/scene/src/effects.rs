@@ -268,11 +268,20 @@ pub enum StyleKind {
         /// `0.0..=1.0`.
         opacity: f32,
     },
+    /// An even line around the outside of the layer.
+    Stroke {
+        /// Its colour (the alpha is not used).
+        color: Rgba,
+        /// `0.0..=1.0`.
+        opacity: f32,
+        /// How wide the line is, in canvas units.
+        size: f32,
+    },
 }
 
 impl StyleKind {
     /// Every style with its starting values, in menu order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::DropShadow {
             color: Rgba::BLACK,
             opacity: 0.6,
@@ -305,6 +314,11 @@ impl StyleKind {
             color: Rgba::rgb(0.95, 0.4, 0.0),
             opacity: 1.0,
         },
+        Self::Stroke {
+            color: Rgba::BLACK,
+            opacity: 1.0,
+            size: 4.0,
+        },
     ];
 
     /// Name shown in the UI.
@@ -315,6 +329,7 @@ impl StyleKind {
             Self::OuterGlow { .. } => "Outer Glow",
             Self::InnerGlow { .. } => "Inner Glow",
             Self::ColorOverlay { .. } => "Colour Overlay",
+            Self::Stroke { .. } => "Stroke Outline",
         }
     }
 
@@ -368,6 +383,11 @@ impl StyleKind {
                 Param::new("Spread", solid, 0.0, 1.0, Percent),
             ],
             Self::ColorOverlay { opacity: o, .. } => vec![opacity(o)],
+            Self::Stroke {
+                opacity: o,
+                size: s,
+                ..
+            } => vec![opacity(o), Param::new("Size", s, 0.5, MAX_RADIUS, Pixels)],
         }
     }
 
@@ -378,7 +398,8 @@ impl StyleKind {
             | Self::InnerShadow { color, .. }
             | Self::OuterGlow { color, .. }
             | Self::InnerGlow { color, .. }
-            | Self::ColorOverlay { color, .. } => color,
+            | Self::ColorOverlay { color, .. }
+            | Self::Stroke { color, .. } => color,
         }
     }
 
