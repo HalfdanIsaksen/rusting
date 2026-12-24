@@ -80,6 +80,13 @@ pub enum CommandError {
     /// The layer is an audio layer, which holds no drawings, keys or objects.
     #[error("it is an audio layer, which only holds a sound; use a drawing layer")]
     AudioLayer,
+    /// The layer is an adjustment layer, which holds no drawings, keys or
+    /// objects.
+    #[error("it is an adjustment layer, which only holds effects; use a drawing layer")]
+    AdjustmentLayer,
+    /// The layer is not an adjustment layer.
+    #[error("the layer is not an adjustment layer")]
+    NotAnAdjustmentLayer,
     /// The layer is not an audio layer.
     #[error("the layer is not an audio layer")]
     NotAnAudioLayer,

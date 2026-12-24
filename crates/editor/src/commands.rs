@@ -3,6 +3,7 @@
 mod assets;
 mod audio;
 mod canvas;
+mod effects;
 mod fill;
 mod frames;
 mod groups;
@@ -16,6 +17,7 @@ mod symbols;
 pub use assets::{AddAsset, RemoveAsset, RenameAsset, SetBrush};
 pub use audio::{AddAudioLayer, SetAudioClip};
 pub use canvas::ResizeCanvas;
+pub use effects::SetAdjustment;
 pub use fill::{AddFill, RemoveFill, ReplaceFill};
 pub use frames::{DuplicateFrame, InsertFrames, MoveFrames, RemoveFrames};
 pub use groups::{GroupLayers, MoveGroup, SetGroup, UngroupLayers};
@@ -36,7 +38,7 @@ pub use symbols::{
 use crate::{Command, CommandError};
 use animation_core::{DrawingId, Fps, FrameIndex, GroupId, LayerId, StrokeId};
 use document::drawing::{DrawingContent, Stroke, VectorDrawing};
-use document::scene::{BlendMode, Layer, MaskMode};
+use document::scene::{BlendMode, Layer, LayerKind, MaskMode};
 use document::timeline::Keyframe;
 use document::{Document, FrameTag, RemovedLayer};
 
@@ -51,6 +53,13 @@ impl AddLayer {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             layer: Layer::new(name),
+        }
+    }
+
+    /// Adds an adjustment layer without effects instead (ADR-028).
+    pub fn adjustment(name: impl Into<String>) -> Self {
+        Self {
+            layer: Layer::adjustment(name),
         }
     }
 
@@ -150,8 +159,8 @@ impl Command for RenameLayer {
 }
 
 /// Fails with [`CommandError::LayerLocked`] unless `layer` exists and is
-/// editable, and with [`CommandError::AudioLayer`] if it is an audio layer:
-/// drawing commands only act on drawing layers.
+/// editable, and with an error naming its kind if it is an audio or
+/// adjustment layer: drawing commands only act on drawing layers.
 fn editable_layer(doc: &Document, layer: LayerId) -> Result<(), CommandError> {
     drawing_layer(doc, layer)?;
     if doc.layers().is_editable(layer) {
@@ -176,12 +185,16 @@ pub(crate) fn not_object_frame(
     }
 }
 
-/// Fails unless `layer` exists and is a drawing layer (not an audio layer).
+/// Fails unless `layer` exists and is a drawing layer (not an audio or adjustment
+/// layer).
 pub(crate) fn drawing_layer(doc: &Document, layer: LayerId) -> Result<(), CommandError> {
     match doc.layers().get(layer) {
         None => Err(CommandError::LayerNotFound),
-        Some(l) if l.is_audio() => Err(CommandError::AudioLayer),
-        Some(_) => Ok(()),
+        Some(l) => match l.kind {
+            LayerKind::Drawing => Ok(()),
+            LayerKind::Audio(_) => Err(CommandError::AudioLayer),
+            LayerKind::Adjustment(_) => Err(CommandError::AdjustmentLayer),
+        },
     }
 }
 

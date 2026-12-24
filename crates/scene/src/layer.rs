@@ -1,5 +1,6 @@
 //! Layers and the layer stack.
 
+use crate::effects::Effect;
 use animation_core::{AssetId, FrameIndex, GroupId, LayerId, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -121,13 +122,16 @@ impl AudioClip {
 }
 
 /// What a layer holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum LayerKind {
     /// Drawings, shown by the keyframes on the layer's track.
     #[default]
     Drawing,
     /// One sound. Its track stays empty and nothing is drawn (ADR-020).
     Audio(AudioClip),
+    /// Effects changing everything below the layer, first to last. Its
+    /// track stays empty (ADR-028).
+    Adjustment(Vec<Effect>),
 }
 
 impl LayerKind {
@@ -191,11 +195,36 @@ impl Layer {
         }
     }
 
+    /// Creates a visible, unlocked adjustment layer with no effects yet and
+    /// a fresh ID.
+    pub fn adjustment(name: impl Into<String>) -> Self {
+        Self {
+            kind: LayerKind::Adjustment(Vec::new()),
+            ..Self::new(name)
+        }
+    }
+
+    /// The effects, if this is an adjustment layer.
+    pub fn effects(&self) -> Option<&[Effect]> {
+        match &self.kind {
+            LayerKind::Adjustment(effects) => Some(effects),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the effects, if this is an adjustment layer.
+    pub fn effects_mut(&mut self) -> Option<&mut Vec<Effect>> {
+        match &mut self.kind {
+            LayerKind::Adjustment(effects) => Some(effects),
+            _ => None,
+        }
+    }
+
     /// The sound, if this is an audio layer.
     pub fn audio_clip(&self) -> Option<&AudioClip> {
         match &self.kind {
             LayerKind::Audio(clip) => Some(clip),
-            LayerKind::Drawing => None,
+            _ => None,
         }
     }
 
@@ -203,7 +232,7 @@ impl Layer {
     pub fn audio_clip_mut(&mut self) -> Option<&mut AudioClip> {
         match &mut self.kind {
             LayerKind::Audio(clip) => Some(clip),
-            LayerKind::Drawing => None,
+            _ => None,
         }
     }
 

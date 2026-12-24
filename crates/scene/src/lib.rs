@@ -2,8 +2,10 @@
 //!
 //! Layers are stored **bottom-to-top**: index 0 is drawn first (furthest back).
 
+pub mod effects;
 pub mod layer;
 
+pub use effects::{Effect, EffectKind, Param, Unit};
 pub use layer::{
     Arrangement, AudioClip, BlendMode, GroupError, Layer, LayerGroup, LayerKind, LayerStack,
     MaskMode, Transform2D,

@@ -39,7 +39,7 @@ pub fn show(ctx: &egui::Context, session: &mut Session) {
         .layers()
         .iter()
         .rev()
-        .filter(|l| !l.is_audio())
+        .filter(|l| l.kind.is_drawing())
         .map(|l| (l.id, l.name.clone()))
         .collect();
     let dirty = session.brush_editor_differs(&editor);

@@ -821,9 +821,14 @@ impl Session {
             return Some("No layer selected — add a layer first".into());
         };
         let group = self.document.layers().group_of(layer.id);
-        if layer.is_audio() {
+        if !layer.kind.is_drawing() {
+            let kind = if layer.is_audio() {
+                "audio"
+            } else {
+                "adjustment"
+            };
             Some(format!(
-                "“{}” is an audio layer — pick a drawing layer",
+                "“{}” is an {kind} layer — pick a drawing layer",
                 layer.name
             ))
         } else if layer.locked {

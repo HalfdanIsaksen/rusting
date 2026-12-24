@@ -176,12 +176,13 @@ impl ConvertToSymbol {
         self.layer_id
     }
 
-    /// The given layers that are audio layers, which the conversion skips.
-    pub fn skipped_audio_layers(doc: &Document, layers: &[LayerId]) -> Vec<LayerId> {
+    /// The given layers that are not drawing layers (audio and adjustment
+    /// layers), which the conversion skips.
+    pub fn skipped_layers(doc: &Document, layers: &[LayerId]) -> Vec<LayerId> {
         layers
             .iter()
             .copied()
-            .filter(|&id| doc.layers().get(id).is_some_and(|l| l.is_audio()))
+            .filter(|&id| doc.layers().get(id).is_some_and(|l| !l.kind.is_drawing()))
             .collect()
     }
 
@@ -193,9 +194,10 @@ impl ConvertToSymbol {
         }
         frame_in_range(doc, start)?;
         let stack = doc.layers();
-        let skipped = Self::skipped_audio_layers(doc, &self.layers);
+        let skipped = Self::skipped_layers(doc, &self.layers);
         if skipped.len() == self.layers.len() {
-            return Err(CommandError::AudioLayer);
+            return super::drawing_layer(doc, self.layers[0])
+                .and(Err(CommandError::NothingToConvert));
         }
         let mut layers = Vec::new();
         for &id in self.layers.iter().filter(|id| !skipped.contains(id)) {
@@ -1613,10 +1615,7 @@ mod tests {
             let clip = *d.layers().get(song).unwrap().audio_clip().unwrap();
             let range = FrameRange::new(FrameIndex(0), FrameIndex(6));
             let layers = vec![a, song, b];
-            assert_eq!(
-                ConvertToSymbol::skipped_audio_layers(&d, &layers),
-                vec![song]
-            );
+            assert_eq!(ConvertToSymbol::skipped_layers(&d, &layers), vec![song]);
             let cmd = ConvertToSymbol::new(layers, range);
             let symbol = cmd.symbol_id();
             let mut h = History::new();
