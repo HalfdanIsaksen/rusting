@@ -269,8 +269,8 @@ fn adjustments_leave_the_workspace_and_checkerboard_alone() {
     canvas.resize(&device, 200, 100);
     let mut render = |background, adjustments| {
         let list = renderer::DrawList {
-            draws: Vec::new(),
             adjustments,
+            ..Default::default()
         };
         let mut encoder = device.create_command_encoder(&Default::default());
         let frame = CanvasFrame {

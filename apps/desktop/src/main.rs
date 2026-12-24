@@ -23,7 +23,7 @@ use document::animation_core::Vec2;
 use document::animation_core::glam::Mat4;
 use document::drawing::{Fill, ItemId, PaintItem, Stroke, VectorDrawing};
 use document::scene::BlendMode;
-use document::{MaskRole, RenderLayer};
+use document::{MaskRole, RenderLayer, Styled};
 use renderer::{
     CanvasFrame, CanvasRenderer, DrawList, DrawListBuilder, Gpu, Mesh, OffscreenRenderer,
     StrokeDraw, StrokeKey, Viewport, affine_matrix, fill_color, fill_gradient, stroke_color,
@@ -565,6 +565,7 @@ fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &She
         draws.adjustments(&list, i);
         draws.set_tint(is_overlay.then_some(ui::session::MASK_TINT));
         draws.set_layer(Some(layer.layer_id), layer.blend, layer.mask);
+        draws.set_styles(layer.layer_id, layer.styled);
         let transform = affine_matrix(&layer.transform);
         if layer.in_object {
             // Objects are not edited in place: draw their contents as they
@@ -667,7 +668,11 @@ fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &She
         draws.set_tint((Some(layer_id) == shown_mask).then_some(ui::session::MASK_TINT));
         let layer = doc.layers().get(layer_id);
         let transform = layer.map_or(Mat4::IDENTITY, |l| transform_matrix(&l.transform));
-        let opacity = layer.map_or(1.0, |l| l.opacity);
+        let mut opacity = layer.map_or(1.0, |l| l.opacity);
+        if let Some(styles) = layer.and_then(|l| l.shown_styles()) {
+            draws.set_styles(layer_id, Some(Styled { styles, opacity }));
+            opacity = 1.0;
+        }
         // shortcut: a first stroke on an empty mask layer previews unmasked, fine until users mind.
         draws.set_layer(
             Some(layer_id),

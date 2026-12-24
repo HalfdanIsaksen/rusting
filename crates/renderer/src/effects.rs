@@ -1,8 +1,10 @@
-//! The full-screen passes of adjustment layer effects (ADR-028).
+//! The full-screen passes of adjustment layer effects and layer styles
+//! (ADR-028).
 
 use crate::canvas_target::CANVAS_RENDER_FORMAT;
+use crate::draw_list::{DrawList, LayerLook};
 use animation_core::glam::Vec2;
-use document::scene::{Effect, EffectKind};
+use document::scene::{Effect, EffectKind, StyleKind};
 
 const EFFECTS_WGSL: &str = include_str!("../../../assets/shaders/effects.wgsl");
 
@@ -10,7 +12,7 @@ const EFFECTS_WGSL: &str = include_str!("../../../assets/shaders/effects.wgsl");
 /// several effects in a row show no banding.
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Number of floats in `Params` in `effects.wgsl`.
-const PARAMS: usize = 12;
+const PARAMS: usize = 16;
 /// Blurs wider than this many pixels (standard deviation) run on a smaller
 /// picture instead, so their cost doesn't grow with their size.
 const MAX_SIGMA: f32 = 5.0;
@@ -67,12 +69,16 @@ pub(crate) struct Effects {
     sampler: wgpu::Sampler,
     color: wgpu::RenderPipeline,
     mix: wgpu::RenderPipeline,
-    /// Effects read one and write the other in turn.
-    work: [wgpu::TextureView; 2],
+    /// Effects read one of the first two and write the other in turn; the
+    /// third holds the shape of a layer with styles.
+    work: [wgpu::TextureView; 3],
     copy: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     bright: wgpu::RenderPipeline,
     bloom: wgpu::RenderPipeline,
+    shape: wgpu::RenderPipeline,
+    style: wgpu::RenderPipeline,
+    fade: wgpu::RenderPipeline,
     /// Two textures to blur in, made the first time something blurs. Each
     /// has a view per level, every level half the size of the one before.
     levels: Option<[Vec<wgpu::TextureView>; 2]>,
@@ -154,6 +160,9 @@ impl Effects {
             blur: pipeline("fs_blur", WORK_FORMAT),
             bright: pipeline("fs_bright", WORK_FORMAT),
             bloom: pipeline("fs_bloom", WORK_FORMAT),
+            shape: pipeline("fs_shape", WORK_FORMAT),
+            style: pipeline("fs_style", WORK_FORMAT),
+            fade: pipeline("fs_fade", WORK_FORMAT),
             levels: None,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("effects"),
@@ -162,16 +171,23 @@ impl Effects {
                 ..Default::default()
             }),
             layout,
-            work: [(); 2].map(|()| texture_levels(device, size, 1).remove(0)),
+            work: [(); 3].map(|()| texture_levels(device, size, 1).remove(0)),
         }
     }
 
-    /// Recreates the textures if the target's size changed.
-    pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+    /// Gets the textures ready to draw `list` on a target of `size`.
+    pub fn prepare(&mut self, device: &wgpu::Device, size: (u32, u32), list: &DrawList) {
         if self.size != size {
             self.size = size;
-            self.work = [(); 2].map(|()| texture_levels(device, size, 1).remove(0));
+            self.work = [(); 3].map(|()| texture_levels(device, size, 1).remove(0));
             self.levels = None;
+        }
+        let mut effects = list.adjustments.iter().flat_map(|a| &a.effects);
+        if !list.looks.is_empty() || effects.any(|e| e.enabled && blurs(&e.kind)) {
+            self.levels.get_or_insert_with(|| {
+                let count = (size.0.min(size.1).ilog2() + 1).min(MAX_LEVELS);
+                [(); 2].map(|()| texture_levels(device, size, count))
+            });
         }
     }
 
@@ -179,7 +195,7 @@ impl Effects {
     /// `target`.
     #[allow(clippy::too_many_arguments)]
     pub fn adjust(
-        &mut self,
+        &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         area: Area,
@@ -188,15 +204,11 @@ impl Effects {
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
-        if effects.iter().any(|e| e.enabled && blurs(&e.kind)) {
-            self.prepare_blur(device);
-        }
-        let this = &*self;
         let mut current = source;
         let mut next = 0;
         for effect in effects.iter().filter(|e| e.enabled) {
-            let into = &this.work[next];
-            let color = |values: &[f32]| (&this.color, params(area, values));
+            let into = &self.work[next];
+            let color = |values: &[f32]| (&self.color, params(area, values));
             let (pipeline, params) = match effect.kind {
                 EffectKind::BrightnessContrast {
                     brightness,
@@ -211,9 +223,9 @@ impl Effects {
                     color(&[2.0, amount, 0.0, 0.0, c.r, c.g, c.b])
                 }
                 EffectKind::GaussianBlur { radius } => {
-                    let blurred = this.blurred(device, encoder, area, radius, current);
+                    let blurred = self.blurred(device, encoder, area, radius, current);
                     let params = params(area.whole(), &[]);
-                    this.pass(device, encoder, &this.copy, params, [blurred, source], into);
+                    self.pass(device, encoder, &self.copy, params, [blurred, source], into);
                     current = into;
                     next = 1 - next;
                     continue;
@@ -224,23 +236,23 @@ impl Effects {
                     intensity,
                 } => {
                     let values = params(area, &[threshold]);
-                    this.pass(
+                    self.pass(
                         device,
                         encoder,
-                        &this.bright,
+                        &self.bright,
                         values,
                         [current, source],
                         into,
                     );
-                    let glow = this.blurred(device, encoder, area, radius, into);
+                    let glow = self.blurred(device, encoder, area, radius, into);
                     let values = params(area, &[intensity]);
-                    this.pass(device, encoder, &this.bloom, values, [glow, current], into);
+                    self.pass(device, encoder, &self.bloom, values, [glow, current], into);
                     current = into;
                     next = 1 - next;
                     continue;
                 }
             };
-            this.pass(device, encoder, pipeline, params, [current, source], into);
+            self.pass(device, encoder, pipeline, params, [current, source], into);
             current = into;
             next = 1 - next;
         }
@@ -248,15 +260,45 @@ impl Effects {
         // Outside the canvas the picture stays empty.
         let within = Some(area.scissor);
         let textures = [current, source];
-        this.pass_within(device, encoder, &this.mix, params, textures, target, within);
+        self.pass_within(device, encoder, &self.mix, params, textures, target, within);
     }
 
-    fn prepare_blur(&mut self, device: &wgpu::Device) {
-        let size = self.size;
-        self.levels.get_or_insert_with(|| {
-            let count = (size.0.min(size.1).ilog2() + 1).min(MAX_LEVELS);
-            [(); 2].map(|()| texture_levels(device, size, count))
-        });
+    /// The layer in `textures[0]` with its styles and opacity applied, shown
+    /// where its mask in `textures[1]` lets it (`mask` as in
+    /// `composite.wgsl`).
+    pub fn styled(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        area: Area,
+        look: &LayerLook,
+        textures: [&wgpu::TextureView; 2],
+        mask: usize,
+    ) -> &wgpu::TextureView {
+        let shape = &self.work[2];
+        let values = params(area, &[mask as f32]);
+        self.pass(device, encoder, &self.shape, values, textures, shape);
+        let (mut current, mut next) = (shape, 0);
+        // From the layer itself outward: what goes over it, topmost last,
+        // then what goes behind it.
+        for order in 0..StyleKind::ALL.len() {
+            let shown = look.styles.iter().filter(|s| s.enabled).map(|s| s.kind);
+            let Some(kind) = shown.into_iter().find(|k| style_order(k) == order) else {
+                continue;
+            };
+            let (values, size) = style_params(area, self.size, kind);
+            let blurred = self.blurred(device, encoder, area, size, shape);
+            let textures = [blurred, current];
+            let into = &self.work[next];
+            self.pass(device, encoder, &self.style, values, textures, into);
+            (current, next) = (into, 1 - next);
+        }
+        // The edges the blur continued past the canvas are cut off again.
+        let (values, within) = (params(area, &[look.opacity]), Some(area.scissor));
+        let textures = [current, shape];
+        let into = &self.work[next];
+        self.pass_within(device, encoder, &self.fade, values, textures, into, within);
+        into
     }
 
     /// `source` blurred by `radius` canvas units, as a texture that may be
@@ -381,7 +423,64 @@ fn blurs(kind: &EffectKind) -> bool {
     )
 }
 
-/// `Params` with `values` in `a` and `b`, the rest zero.
+/// When a style is added: over the layer first, then behind it.
+fn style_order(kind: &StyleKind) -> usize {
+    match kind {
+        StyleKind::ColorOverlay { .. } => 0,
+        StyleKind::InnerGlow { .. } => 1,
+        StyleKind::InnerShadow { .. } => 2,
+        StyleKind::OuterGlow { .. } => 3,
+        StyleKind::DropShadow { .. } => 4,
+    }
+}
+
+/// The `Params` of a style, and how much to blur the layer's shape for it.
+fn style_params(area: Area, size: (u32, u32), style: StyleKind) -> ([f32; PARAMS], f32) {
+    const BEHIND: f32 = 0.0;
+    const INSIDE: f32 = 1.0;
+    const OVER: f32 = 2.0;
+    let (kind, color, opacity, blur, spread, (angle, distance)) = match style {
+        StyleKind::DropShadow {
+            color,
+            opacity,
+            angle,
+            distance,
+            size,
+            spread,
+        } => (BEHIND, color, opacity, size, spread, (angle, distance)),
+        StyleKind::InnerShadow {
+            color,
+            opacity,
+            angle,
+            distance,
+            size,
+            spread,
+        } => (INSIDE, color, opacity, size, spread, (angle, distance)),
+        StyleKind::OuterGlow {
+            color,
+            opacity,
+            size,
+            spread,
+        } => (BEHIND, color, opacity, size, spread, (0.0, 0.0)),
+        StyleKind::InnerGlow {
+            color,
+            opacity,
+            size,
+            spread,
+        } => (INSIDE, color, opacity, size, spread, (0.0, 0.0)),
+        StyleKind::ColorOverlay { color, opacity } => (OVER, color, opacity, 0.0, 0.0, (0.0, 0.0)),
+    };
+    // Away from the light; y points down.
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let pixels = Vec2::new(-cos, sin) * distance * area.scale;
+    let offset = pixels / Vec2::new(size.0 as f32, size.1 as f32);
+    let values = [
+        kind, opacity, spread, 0.0, color.r, color.g, color.b, 0.0, offset.x, offset.y,
+    ];
+    (params(area, &values), blur)
+}
+
+/// `Params` with `values` from `a` on, the rest zero.
 fn params(area: Area, values: &[f32]) -> [f32; PARAMS] {
     let mut all = [0.0; PARAMS];
     all[..4].copy_from_slice(&area.rect);

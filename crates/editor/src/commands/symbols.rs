@@ -293,6 +293,14 @@ impl ConvertToSymbol {
         let mut layer = layer;
         layer.id = self.layer_id;
         layer.transform = document::scene::Transform2D::IDENTITY;
+        // Styles don't show inside an object, so a layer converted on its
+        // own keeps them on the object's layer.
+        if let [(_, only)] = layers[..] {
+            layer.styles = stack
+                .get(only)
+                .map(|l| l.styles.clone())
+                .unwrap_or_default();
+        }
         let mut track = Track::new();
         track.set_key(start, Keyframe::Instance(InstanceKey::new(symbol.id)));
         if end.0 < doc.frame_count {
@@ -438,6 +446,10 @@ impl ConvertItemsToSymbol {
 
         let (mut layer, index) = object_layer(doc, &name, self.layer)?;
         layer.id = self.layer_id;
+        // The items keep their look: styles don't show inside an object.
+        if let Some(source) = doc.layers().get(self.layer) {
+            layer.styles = source.styles.clone();
+        }
         let mut track = Track::new();
         let key =
             InstanceKey::new(symbol.id).with_transform(InstanceTransform::from_translation(centre));

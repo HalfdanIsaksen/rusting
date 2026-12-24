@@ -224,6 +224,12 @@ impl Layer {
         }
     }
 
+    /// The styles, if any is switched on. A mask layer shows no artwork, so
+    /// it has none.
+    pub fn shown_styles(&self) -> Option<&[LayerStyle]> {
+        (self.mask.is_none() && self.styles.iter().any(|s| s.enabled)).then_some(&self.styles)
+    }
+
     /// The sound, if this is an audio layer.
     pub fn audio_clip(&self) -> Option<&AudioClip> {
         match &self.kind {

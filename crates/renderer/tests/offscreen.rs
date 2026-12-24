@@ -5,7 +5,7 @@
 
 use animation_core::{FrameIndex, Rgba, Vec2};
 use document::drawing::{DrawingContent, Fill, FillShape, Gradient, VectorDrawing};
-use document::scene::{BlendMode, Effect, EffectKind, Layer, MaskMode};
+use document::scene::{BlendMode, Effect, EffectKind, Layer, LayerStyle, MaskMode, StyleKind};
 use document::timeline::Keyframe;
 use document::{CanvasAnchor, CanvasSize, Document};
 use renderer::{DrawListBuilder, OffscreenFrame, OffscreenRenderer, headless_device};
@@ -724,4 +724,153 @@ fn bloom_makes_only_bright_areas_glow() {
     assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
     let (_, outside) = beside(Rgba::WHITE, bloom(1.0, 1.0));
     assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+}
+
+const RED: Rgba = Rgba::rgb(1.0, 0.0, 0.0);
+const BLUE: Rgba = Rgba::rgb(0.0, 0.0, 1.0);
+
+/// An 80x40 document with a red square at 20..40 x 10..30 with `styles`.
+fn styled_square(styles: &[StyleKind]) -> (Document, document::animation_core::LayerId) {
+    let mut doc = blank(80, 40);
+    let square = rect_fill(Vec2::new(20.0, 10.0), Vec2::new(40.0, 30.0), RED);
+    let layer = add_fill(&mut doc, square);
+    doc.layer_mut(layer).unwrap().styles = styles.iter().copied().map(LayerStyle::new).collect();
+    (doc, layer)
+}
+
+fn shadow(angle: f32, distance: f32, size: f32) -> StyleKind {
+    StyleKind::DropShadow {
+        color: BLUE,
+        opacity: 1.0,
+        angle,
+        distance,
+        size,
+        spread: 0.0,
+    }
+}
+
+#[test]
+fn a_drop_shadow_falls_away_from_the_light_and_behind_the_layer() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (red, blue, none) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
+    for (angle, shaded, clear) in [
+        (180.0, (45, 20), (15, 20)),
+        (0.0, (15, 20), (45, 20)),
+        (90.0, (30, 35), (30, 5)),
+        (-90.0, (30, 5), (30, 35)),
+    ] {
+        let (doc, _) = styled_square(&[shadow(angle, 8.0, 0.0)]);
+        let pixels = render(gpu, &doc, 1.0, None);
+        let at = |(x, y)| pixel(&pixels, x, y);
+        assert!(close(at((30, 20)), red), "{angle}: {:?}", at((30, 20)));
+        assert!(close(at(shaded), blue), "{angle}: {:?}", at(shaded));
+        assert_eq!(at(clear), none, "{angle}");
+    }
+
+    // The layer's opacity fades the shadow with it, and 0 hides both.
+    let (mut doc, layer) = styled_square(&[shadow(180.0, 8.0, 0.0)]);
+    doc.layer_mut(layer).unwrap().opacity = 0.5;
+    let pixels = render(gpu, &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 30, 20), [255, 0, 0, 128]));
+    assert!(close(pixel(&pixels, 45, 20), [0, 0, 255, 128]));
+
+    // A mask cuts the shape first, so the shadow follows the mask.
+    let (mut doc, _) = styled_square(&[shadow(180.0, 8.0, 0.0)]);
+    let half = rect_fill(Vec2::ZERO, Vec2::new(30.0, 40.0), Rgba::WHITE);
+    let mask = add_fill(&mut doc, half);
+    doc.layer_mut(mask).unwrap().mask = Some(MaskMode::Normal);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(close(at(25), red) && close(at(34), blue), "{:?}", at(34));
+    assert_eq!(at(45), none);
+
+    // A soft shadow looks the same at every export scale.
+    let (doc, _) = styled_square(&[shadow(120.0, 6.0, 10.0)]);
+    let (small, large) = (render(gpu, &doc, 1.0, None), render(gpu, &doc, 3.0, None));
+    for (x, y) in [(44, 20), (46, 34), (30, 36), (18, 20)] {
+        let (a, b) = (pixel(&small, x, y), pixel(&large, x * 3 + 1, y * 3 + 1));
+        assert!(a[3].abs_diff(b[3]) <= 4, "{x},{y}: {a:?} != {b:?}");
+    }
+}
+
+#[test]
+fn glows_inner_shadow_and_overlay_stay_on_their_side_of_the_edge() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (red, none) = ([255, 0, 0, 255], [0; 4]);
+    let outer = |spread| StyleKind::OuterGlow {
+        color: BLUE,
+        opacity: 1.0,
+        size: 6.0,
+        spread,
+    };
+    let (doc, _) = styled_square(&[outer(0.0)]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(close(at(21), red), "inside is untouched: {:?}", at(21));
+    assert!(
+        at(41)[3] > at(43)[3] && at(43)[3] > 10,
+        "fades: {:?}",
+        at(43)
+    );
+    assert!(close(at(41), [0, 0, 255, at(41)[3]]));
+    assert_eq!(at(60), none);
+    let (doc, _) = styled_square(&[outer(1.0)]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(at(44)[3] > 250, "solid up to its size: {:?}", at(44));
+    assert!(at(48)[3] < 5, "{:?}", at(48));
+
+    let inner = StyleKind::InnerGlow {
+        color: BLUE,
+        opacity: 1.0,
+        size: 6.0,
+        spread: 0.0,
+    };
+    let (mut doc, layer) = styled_square(&[inner]);
+    // At half opacity the glow still only follows the edge.
+    doc.layer_mut(layer).unwrap().opacity = 0.5;
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(at(20)[2] > 150 && at(20)[3] == at(30)[3], "{:?}", at(20));
+    assert!(close(at(30), [255, 0, 0, 128]), "{:?}", at(30));
+    assert_eq!(at(42), none, "nothing outside");
+
+    // Artwork running off the canvas has no edge there.
+    let mut doc = blank(80, 40);
+    let square = rect_fill(Vec2::new(-20.0, -20.0), Vec2::new(40.0, 60.0), RED);
+    let layer = add_fill(&mut doc, square);
+    doc.layer_mut(layer).unwrap().styles = vec![LayerStyle::new(inner)];
+    let pixels = render(gpu, &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 0, 0), red));
+
+    let cut = StyleKind::InnerShadow {
+        color: BLUE,
+        opacity: 1.0,
+        angle: 180.0,
+        distance: 5.0,
+        size: 0.0,
+        spread: 0.0,
+    };
+    let (doc, _) = styled_square(&[cut]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(close(at(22), [0, 0, 255, 255]), "{:?}", at(22));
+    assert!(close(at(30), red) && at(42) == none);
+
+    let overlay = StyleKind::ColorOverlay {
+        color: BLUE,
+        opacity: 0.5,
+    };
+    let (doc, _) = styled_square(&[overlay]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 30, 20), [188, 0, 188, 255]));
+    assert_eq!(pixel(&pixels, 60, 20), none);
 }

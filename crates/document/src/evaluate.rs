@@ -12,7 +12,7 @@ use animation_core::glam::Affine2;
 use animation_core::{FrameIndex, LayerId, SymbolId, Vec2};
 use drawing::VectorDrawing;
 use drawing::select::rect_union;
-use scene::{BlendMode, Effect, LayerKind, MaskMode};
+use scene::{BlendMode, Effect, LayerKind, LayerStyle, MaskMode};
 use timeline::{InstanceKey, Keyframe, Track};
 
 /// How deep symbols may nest inside each other. Deeper instances (only
@@ -43,6 +43,19 @@ pub struct RenderLayer<'a> {
     pub in_object: bool,
     /// The layer's part in a layer mask (ADR-027).
     pub mask: MaskRole,
+    /// The layer's styles, if it has any that show.
+    pub styled: Option<Styled<'a>>,
+}
+
+/// A layer's styles (ADR-028). They follow its shape, so the layer is drawn
+/// opaque ([`RenderLayer::opacity`] leaves out the layer's and its group's
+/// opacity) and faded with its styles afterwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Styled<'a> {
+    /// The styles, including switched-off ones.
+    pub styles: &'a [LayerStyle],
+    /// Layer opacity, times its group's.
+    pub opacity: f32,
 }
 
 /// A render layer's part in a layer mask (ADR-027). In a [`RenderList`]
@@ -115,13 +128,14 @@ pub fn transform_rect(transform: &Affine2, (min, max): (Vec2, Vec2)) -> (Vec2, V
 /// Where the drawings of one track land: the document layer they count as,
 /// and the accumulated transform and opacity.
 #[derive(Clone, Copy)]
-struct Context {
+struct Context<'a> {
     layer_id: LayerId,
     blend: BlendMode,
     opacity: f32,
     transform: Affine2,
     depth: usize,
     mask: MaskRole,
+    styled: Option<Styled<'a>>,
 }
 
 impl Document {
@@ -166,13 +180,18 @@ impl Document {
                         inverted: m.mask == Some(MaskMode::Inverted),
                     })
             };
+            let opacity = stack.effective_opacity(layer.id);
+            let styled = layer
+                .shown_styles()
+                .map(|styles| Styled { styles, opacity });
             let context = Context {
                 layer_id: layer.id,
                 blend: layer.blend,
-                opacity: stack.effective_opacity(layer.id),
+                opacity: if styled.is_some() { 1.0 } else { opacity },
                 transform: layer.transform.to_affine(),
                 depth: 0,
                 mask,
+                styled,
             };
             self.push_exposed(track, frame, context, &mut layers);
         }
@@ -206,6 +225,7 @@ impl Document {
                 transform: Affine2::IDENTITY,
                 depth: 0,
                 mask: MaskRole::None,
+                styled: None,
             };
             self.push_instance(&key, 0, context, &mut layers);
         }
@@ -230,6 +250,7 @@ impl Document {
             transform: l.transform.to_affine(),
             depth: 0,
             mask: MaskRole::None,
+            styled: None,
         };
         self.push_instance(&key, frame.0 - at.0, context, &mut layers);
         RenderList {
@@ -244,7 +265,7 @@ impl Document {
         &'a self,
         track: &'a Track,
         frame: FrameIndex,
-        context: Context,
+        context: Context<'a>,
         out: &mut Vec<RenderLayer<'a>>,
     ) {
         match track.exposed_key(frame) {
@@ -258,6 +279,7 @@ impl Document {
                         drawing,
                         in_object: context.depth > 0,
                         mask: context.mask,
+                        styled: context.styled,
                     });
                 }
             }
@@ -277,7 +299,7 @@ impl Document {
         &'a self,
         key: &InstanceKey,
         elapsed: u32,
-        context: Context,
+        context: Context<'a>,
         out: &mut Vec<RenderLayer<'a>>,
     ) {
         if context.depth >= MAX_SYMBOL_DEPTH {
@@ -308,6 +330,8 @@ impl Document {
                 depth: context.depth + 1,
                 // shortcut: mask flags inside objects are ignored, nest masks there if users ask.
                 mask: context.mask,
+                // Styles inside objects are ignored, like masks.
+                styled: context.styled,
             };
             self.push_exposed(track, inner, inner_context, out);
         }
@@ -400,6 +424,33 @@ mod tests {
         d.layer_mut(id).unwrap().effects_mut().unwrap()[0].enabled = true;
         d.layer_mut(id).unwrap().visible = false;
         assert!(d.evaluate(FrameIndex(0)).adjustments.is_empty(), "hidden");
+    }
+
+    #[test]
+    fn a_styled_layer_keeps_its_opacity_apart() {
+        use scene::StyleKind;
+        let mut d = Document::new(
+            "T",
+            CanvasSize {
+                width: 10,
+                height: 10,
+            },
+        );
+        let layer = d.add_layer("L");
+        let drawing = d.add_drawing(DrawingContent::default());
+        d.track_mut(layer)
+            .unwrap()
+            .set_key(FrameIndex(0), Keyframe::Drawing(drawing));
+        let l = d.layer_mut(layer).unwrap();
+        l.opacity = 0.5;
+        l.styles = vec![LayerStyle::new(StyleKind::ALL[0])];
+        let shown = |d: &Document| {
+            let l = d.evaluate(FrameIndex(0)).layers[0];
+            (l.opacity, l.styled.map(|s| s.opacity))
+        };
+        assert_eq!(shown(&d), (1.0, Some(0.5)));
+        d.layer_mut(layer).unwrap().styles[0].enabled = false;
+        assert_eq!(shown(&d), (0.5, None));
     }
 
     #[test]

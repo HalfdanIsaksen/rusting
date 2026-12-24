@@ -1,4 +1,4 @@
-// Full-screen passes of adjustment layer effects (ADR-028). Every texture
+// Full-screen passes of adjustment layer effects and layer styles (ADR-028). Every texture
 // holds premultiplied linear colour. Texture coordinates cover the whole
 // render target; `rect` is the part of it the canvas covers.
 
@@ -7,6 +7,7 @@ struct Params {
     rect: vec4<f32>,
     a: vec4<f32>,
     b: vec4<f32>,
+    c: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -128,4 +129,40 @@ fn fs_bloom(in: Varying) -> @location(0) vec4<f32> {
     let base = textureSampleLevel(original, samp, in.uv, 0.0);
     let glow = min(textureSampleLevel(source, samp, in.uv, 0.0) * params.a.x, vec4<f32>(1.0));
     return base + glow - base * glow;
+}
+
+// A styled layer's shape: `source` where its mask (`original`) lets it
+// show. `a.x` as MASK in composite.wgsl.
+@fragment
+fn fs_shape(in: Varying) -> @location(0) vec4<f32> {
+    let coverage = textureSampleLevel(original, samp, in.uv, 0.0).a;
+    let shown = array(1.0, coverage, 1.0 - coverage)[u32(params.a.x)];
+    return textureSampleLevel(source, samp, in.uv, 0.0) * shown;
+}
+
+// Adds one layer style in colour `b` to the layer so far (`original`), from
+// its blurred shape (`source`) moved by `c.xy`. `a` is the kind (0 behind
+// the layer, 1 inside its edge, 2 all over it), the opacity, and how much of
+// the soft edge is solid.
+@fragment
+fn fs_style(in: Varying) -> @location(0) vec4<f32> {
+    let layer = textureSampleLevel(original, samp, in.uv, 0.0);
+    let blurred = textureSampleLevel(source, samp, in.uv - params.c.xy, 0.0).a;
+    let kind = u32(params.a.x);
+    // Full from where the blur falls to 2% (twice its deviation: the style's
+    // size) when all of the edge is solid.
+    let solid = params.a.z;
+    let edge = select(blurred, 1.0 - blurred, kind == 1u);
+    let ramp = saturate((edge - solid * 0.015) / (pow(0.023, solid) - solid * 0.015));
+    let amount = select(ramp, 1.0, kind == 2u) * params.a.y;
+    if kind == 0u {
+        return layer + vec4<f32>(params.b.rgb, 1.0) * amount * (1.0 - layer.a);
+    }
+    return vec4<f32>(mix(layer.rgb, params.b.rgb * layer.a, amount), layer.a);
+}
+
+// `source` times the opacity `a.x`.
+@fragment
+fn fs_fade(in: Varying) -> @location(0) vec4<f32> {
+    return textureSampleLevel(source, samp, in.uv, 0.0) * params.a.x;
 }

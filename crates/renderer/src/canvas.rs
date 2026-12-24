@@ -643,12 +643,16 @@ impl CanvasRenderer {
             None => Vec::new(),
         };
         let adjusted = steps.iter().any(|s| matches!(s, Step::Adjust(_)));
-        if adjusted {
-            let size = (width, height);
+        let size = (width, height);
+        if adjusted || !frame.strokes.looks.is_empty() {
             self.effects
                 .get_or_insert_with(|| Effects::new(device, size))
-                .resize(device, size);
+                .prepare(device, size, frame.strokes);
         }
+        let area = scissor.map(|s| {
+            let scale = (rect_max.x - rect_min.x) / viewport.canvas_size.x.max(1.0);
+            Area::new((rect_min, rect_max), size, s, scale)
+        });
         // Effects must not reach the workspace and checkerboard, which are
         // not part of the picture: the artwork is then composited on its
         // own and goes over them last.
@@ -681,13 +685,11 @@ impl CanvasRenderer {
             let group = match step {
                 Step::Group(group) => group,
                 Step::Adjust(adjustment) => {
-                    if let (Some(effects), Some(scissor)) = (&mut self.effects, scissor) {
-                        let scale = (rect_max.x - rect_min.x) / viewport.canvas_size.x.max(1.0);
-                        let size = (width, height);
+                    if let (Some(effects), Some(area)) = (&self.effects, area) {
                         effects.adjust(
                             device,
                             encoder,
-                            Area::new((rect_min, rect_max), size, scissor, scale),
+                            area,
                             &adjustment.effects,
                             adjustment.opacity,
                             &canvases[current],
@@ -722,15 +724,22 @@ impl CanvasRenderer {
                 Some((false, _)) => 1,
                 Some((true, _)) => 2,
             };
+            let (mut layer, mut mask) = (self.target.layer_view(), mask);
+            if let (Some(look), Some(effects), Some(area)) = (
+                frame.strokes.look(draws[group.range.start].layer),
+                &self.effects,
+                area,
+            ) {
+                // Styles follow the masked shape, so the mask goes first.
+                let textures = [layer, self.target.mask_view()];
+                layer = effects.styled(device, encoder, area, look, textures, mask);
+                mask = 0;
+            }
             self.draw_composite(
                 device,
                 encoder,
                 &self.composite[mask * BlendMode::ALL.len() + blend_index(group.blend)],
-                [
-                    &canvases[current],
-                    self.target.layer_view(),
-                    self.target.mask_view(),
-                ],
+                [&canvases[current], layer, self.target.mask_view()],
                 &canvases[1 - current],
             );
             current = 1 - current;
@@ -1124,13 +1133,17 @@ fn steps(list: &DrawList) -> Vec<Step<'_>> {
     let mut start = 0;
     let mut add_groups = |steps: &mut Vec<Step<'_>>, end: usize| {
         let shift = |r: Range<usize>| r.start + start..r.end + start;
-        steps.extend(blend_groups(&list.draws[start..end]).into_iter().map(|g| {
-            Step::Group(Group {
-                range: shift(g.range),
-                blend: g.blend,
-                mask: g.mask.map(|(inverted, m)| (inverted, shift(m))),
-            })
-        }));
+        steps.extend(
+            blend_groups(&list.draws[start..end], |l| list.look(l).is_some())
+                .into_iter()
+                .map(|g| {
+                    Step::Group(Group {
+                        range: shift(g.range),
+                        blend: g.blend,
+                        mask: g.mask.map(|(inverted, m)| (inverted, shift(m))),
+                    })
+                }),
+        );
         start = end;
     };
     for adjustment in &list.adjustments {
@@ -1143,9 +1156,9 @@ fn steps(list: &DrawList) -> Vec<Step<'_>> {
 
 /// Splits draws into groups composited one at a time: a run of Normal draws
 /// is one group (source-over is associative, so they can share a texture);
-/// a layer with another mode, or with a mask, is its own group. `Mask`
+/// a layer with another mode, a mask or styles is its own group. `Mask`
 /// draws join the masked group right before them; any other is dropped.
-fn blend_groups(draws: &[StrokeDraw]) -> Vec<Group> {
+fn blend_groups(draws: &[StrokeDraw], styled: impl Fn(Option<LayerId>) -> bool) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     for (i, draw) in draws.iter().enumerate() {
         let last = groups.last_mut();
@@ -1175,7 +1188,10 @@ fn blend_groups(draws: &[StrokeDraw]) -> Vec<Group> {
             (MaskRole::None, Some(g))
                 if g.mask.is_none()
                     && g.blend == draw.blend
-                    && (draw.blend == BlendMode::Normal || draws[i - 1].layer == draw.layer) =>
+                    && (draws[i - 1].layer == draw.layer
+                        || draw.blend == BlendMode::Normal
+                            && !styled(draw.layer)
+                            && !styled(draws[i - 1].layer)) =>
             {
                 g.range.end = i + 1;
             }
@@ -1454,14 +1470,19 @@ mod tests {
         };
         let n = BlendMode::Normal;
         let draws = [draw(a, n), draw(b, n), draw(b, n)];
-        assert_eq!(blend_groups(&draws), [group(0..3, n)]);
+        assert_eq!(blend_groups(&draws, |_| false), [group(0..3, n)]);
+        // A layer with styles is on its own.
+        assert_eq!(
+            blend_groups(&draws, |l| l == Some(b)),
+            [group(0..1, n), group(1..3, n)]
+        );
         let m = BlendMode::Multiply;
         let draws = [draw(a, m), draw(a, m), draw(b, m), draw(b, n), draw(a, n)];
         assert_eq!(
-            blend_groups(&draws),
+            blend_groups(&draws, |_| false),
             [group(0..2, m), group(2..3, m), group(3..5, n)]
         );
-        assert_eq!(blend_groups(&[]), []);
+        assert_eq!(blend_groups(&[], |_| false), []);
 
         // A masked layer is its own group and takes the mask draws after it.
         let (c, k) = (LayerId::new(), LayerId::new());
@@ -1478,7 +1499,7 @@ mod tests {
             masked(k, n, MaskRole::Mask),
         ];
         assert_eq!(
-            blend_groups(&draws),
+            blend_groups(&draws, |_| false),
             [
                 group(0..1, n),
                 Group {

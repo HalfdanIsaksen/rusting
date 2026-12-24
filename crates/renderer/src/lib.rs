@@ -26,7 +26,7 @@ pub use canvas_target::{
     CanvasTarget,
 };
 pub use draw_list::{
-    Adjustment, DrawList, DrawListBuilder, fill_color, fill_gradient, stroke_color,
+    Adjustment, DrawList, DrawListBuilder, LayerLook, fill_color, fill_gradient, stroke_color,
 };
 pub use gpu::{Gpu, RendererError, headless_device};
 pub use mesh::{Mesh, MeshRef, MeshSource};

@@ -12,8 +12,8 @@ use crate::canvas::{BrushDraw, StrokeDraw, affine_matrix};
 use crate::stroke_cache::{StrokeCache, StrokeKey};
 use animation_core::glam::Mat4;
 use animation_core::{AssetId, LayerId, Rgba};
-use document::scene::{BlendMode, Effect};
-use document::{Asset, MaskRole, RenderList};
+use document::scene::{BlendMode, Effect, LayerStyle};
+use document::{Asset, MaskRole, RenderList, Styled};
 use drawing::{BrushData, Fill, Gradient, Image, PaintItem, Stroke, tessellate, tessellate_fill};
 use std::collections::BTreeMap;
 
@@ -48,6 +48,27 @@ pub struct DrawList {
     pub draws: Vec<StrokeDraw>,
     /// The adjustment layers, bottom to top (ADR-028).
     pub adjustments: Vec<Adjustment>,
+    /// The layers with styles.
+    pub looks: Vec<LayerLook>,
+}
+
+impl DrawList {
+    /// The styles of `layer`, if it has any that show.
+    pub fn look(&self, layer: Option<LayerId>) -> Option<&LayerLook> {
+        let layer = layer?;
+        self.looks.iter().find(|l| l.layer == layer)
+    }
+}
+
+/// A layer's styles (ADR-028). Its draws leave out the layer opacity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerLook {
+    /// The layer.
+    pub layer: LayerId,
+    /// Layer opacity, for the layer and its styles together.
+    pub opacity: f32,
+    /// The styles, including switched-off ones.
+    pub styles: Vec<LayerStyle>,
 }
 
 impl From<Vec<StrokeDraw>> for DrawList {
@@ -123,6 +144,19 @@ impl<'a> DrawListBuilder<'a> {
         self.layer = layer;
         self.blend = blend;
         self.mask = mask;
+    }
+
+    /// Gives every draw of `layer` its styles.
+    pub fn set_styles(&mut self, layer: LayerId, styled: Option<Styled<'_>>) {
+        if let Some(styled) = styled
+            && self.list.look(Some(layer)).is_none()
+        {
+            self.list.looks.push(LayerLook {
+                layer,
+                opacity: styled.opacity,
+                styles: styled.styles.to_vec(),
+            });
+        }
     }
 
     /// Draws added from now on take `tint`'s colour, their alpha times its
@@ -253,6 +287,7 @@ impl<'a> DrawListBuilder<'a> {
         for (i, layer) in list.layers.iter().enumerate() {
             self.adjustments(list, i);
             self.set_layer(Some(layer.layer_id), layer.blend, layer.mask);
+            self.set_styles(layer.layer_id, layer.styled);
             let transform = affine_matrix(&layer.transform);
             for item in layer.drawing.paint_order() {
                 match item {
