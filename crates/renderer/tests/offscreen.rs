@@ -691,3 +691,37 @@ fn blur_spreads_transparency_without_darkening() {
     assert!((115..=135).contains(&edge[3]), "{edge:?}");
     assert!(edge[0] > 250 && edge[1] < 5, "still pure red: {edge:?}");
 }
+
+#[test]
+fn bloom_makes_only_bright_areas_glow() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let bloom = |threshold, intensity| EffectKind::Bloom {
+        threshold,
+        radius: 12.0,
+        intensity,
+    };
+    // Pixels beside a square of `color` on black.
+    let beside = |color, kind| {
+        let mut doc = blank(80, 40);
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::ZERO, Vec2::new(40.0, 40.0), color),
+        );
+        add_adjustment(&mut doc, 1.0, &[kind]);
+        let pixels = render((&device, &queue), &doc, 1.0, Some(Rgba::BLACK));
+        (pixel(&pixels, 10, 20), pixel(&pixels, 43, 20))
+    };
+    let dark = Rgba::rgb(0.05, 0.05, 0.05);
+    let (inside, outside) = beside(Rgba::WHITE, bloom(0.6, 1.0));
+    assert!(close(inside, [255; 4]) && outside[0] > 60, "{outside:?}");
+    let (inside, outside) = beside(dark, bloom(0.6, 1.0));
+    assert!(close(inside, [63, 63, 63, 255]), "{inside:?}");
+    assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+    let (_, outside) = beside(Rgba::WHITE, bloom(0.6, 0.0));
+    assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+    let (_, outside) = beside(Rgba::WHITE, bloom(1.0, 1.0));
+    assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+}

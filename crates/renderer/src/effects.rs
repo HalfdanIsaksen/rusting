@@ -71,6 +71,8 @@ pub(crate) struct Effects {
     work: [wgpu::TextureView; 2],
     copy: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    bright: wgpu::RenderPipeline,
+    bloom: wgpu::RenderPipeline,
     /// Two textures to blur in, made the first time something blurs. Each
     /// has a view per level, every level half the size of the one before.
     levels: Option<[Vec<wgpu::TextureView>; 2]>,
@@ -150,6 +152,8 @@ impl Effects {
             mix: pipeline("fs_mix", CANVAS_RENDER_FORMAT),
             copy: pipeline("fs_copy", WORK_FORMAT),
             blur: pipeline("fs_blur", WORK_FORMAT),
+            bright: pipeline("fs_bright", WORK_FORMAT),
+            bloom: pipeline("fs_bloom", WORK_FORMAT),
             levels: None,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("effects"),
@@ -214,7 +218,27 @@ impl Effects {
                     next = 1 - next;
                     continue;
                 }
-                EffectKind::Bloom { .. } => continue,
+                EffectKind::Bloom {
+                    threshold,
+                    radius,
+                    intensity,
+                } => {
+                    let values = params(area, &[threshold]);
+                    this.pass(
+                        device,
+                        encoder,
+                        &this.bright,
+                        values,
+                        [current, source],
+                        into,
+                    );
+                    let glow = this.blurred(device, encoder, area, radius, into);
+                    let values = params(area, &[intensity]);
+                    this.pass(device, encoder, &this.bloom, values, [glow, current], into);
+                    current = into;
+                    next = 1 - next;
+                    continue;
+                }
             };
             this.pass(device, encoder, pipeline, params, [current, source], into);
             current = into;

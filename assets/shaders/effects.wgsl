@@ -111,3 +111,21 @@ fn fs_blur(in: Varying) -> @location(0) vec4<f32> {
     }
     return sum / total;
 }
+
+// The part of the picture that glows in a bloom: colours whose brightest
+// channel is above `a.x`, fading in a little above it.
+@fragment
+fn fs_bright(in: Varying) -> @location(0) vec4<f32> {
+    let s = textureSampleLevel(source, samp, in.uv, 0.0);
+    let c = to_srgb(s.rgb / max(s.a, 1e-6));
+    let brightest = max(c.r, max(c.g, c.b));
+    return s * smoothstep(params.a.x, params.a.x + 0.1, brightest);
+}
+
+// Screens the blurred bright parts (`source`) over the picture, `a.x` strong.
+@fragment
+fn fs_bloom(in: Varying) -> @location(0) vec4<f32> {
+    let base = textureSampleLevel(original, samp, in.uv, 0.0);
+    let glow = min(textureSampleLevel(source, samp, in.uv, 0.0) * params.a.x, vec4<f32>(1.0));
+    return base + glow - base * glow;
+}
