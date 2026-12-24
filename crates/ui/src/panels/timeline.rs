@@ -350,6 +350,8 @@ pub(super) struct Row {
     pub(super) audio: bool,
     /// Whether it is an adjustment layer (ADR-028).
     pub(super) adjustment: bool,
+    /// Whether it shows layer styles.
+    pub(super) styled: bool,
     /// Layers only: the layer's mask mode, if it is a mask (ADR-027).
     pub(super) mask: Option<MaskMode>,
     /// Layers only: whether it can be a mask, being a drawing layer over
@@ -389,6 +391,7 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
                 collapsed: collapsed.contains(&g.id),
                 audio: false,
                 adjustment: false,
+                styled: false,
                 mask: None,
                 can_mask: false,
             });
@@ -409,6 +412,7 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
             collapsed: false,
             audio: l.is_audio(),
             adjustment: l.effects().is_some(),
+            styled: l.shown_styles().is_some(),
             mask: l.mask,
             can_mask: l.kind.is_drawing()
                 && stack

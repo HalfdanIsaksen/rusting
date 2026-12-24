@@ -560,6 +560,17 @@ pub fn sliders(painter: &Painter, rect: Rect, color: Color32) {
     }
 }
 
+/// The letters "fx" (a layer with styles).
+pub fn fx(painter: &Painter, rect: Rect, color: Color32) {
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "fx",
+        egui::FontId::proportional(rect.height() * 0.9),
+        color,
+    );
+}
+
 /// A folder (a layer group).
 pub fn folder(painter: &Painter, rect: Rect, color: Color32) {
     outline(

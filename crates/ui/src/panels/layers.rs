@@ -322,6 +322,18 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             name_rect.min.x = mask_rect.right() + 2.0;
         }
 
+        if let (true, RowKind::Layer(id)) = (row.styled, row.kind) {
+            let fx_rect = Rect::from_center_size(
+                Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
+                vec2(ICON_SIZE + 4.0, ROW_HEIGHT),
+            );
+            let tip = "Change the layer's styles";
+            if icon_button(ui, fx_rect, ("row_fx", id), icons::fx, true, false, tip) {
+                session.layer_styles = Some(id);
+            }
+            name_rect.min.x = fx_rect.right() + 2.0;
+        }
+
         if row.audio || row.adjustment {
             let speaker_rect = Rect::from_center_size(
                 Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
@@ -426,6 +438,20 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
                         .clicked()
                     {
                         convert = Some(id);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            !row.audio && !row.adjustment && row.mask.is_none(),
+                            egui::Button::new("Layer Styles…"),
+                        )
+                        .on_hover_text(
+                            "Add a shadow, a glow or a colour to everything on the layer",
+                        )
+                        .on_disabled_hover_text("Only drawing layers that aren't masks show styles")
+                        .clicked()
+                    {
+                        session.layer_styles = Some(id);
                         ui.close();
                     }
                     ui.separator();

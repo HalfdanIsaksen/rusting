@@ -74,6 +74,7 @@ One line per feature. The full guide is in the [docs](https://rusting-animation.
 - **Timeline**: frame-by-frame keys with stepped exposure, insert, delete, duplicate, move, copy, paste and reverse frames, set the animation length, onion skin and playback. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
 - **Layers**: add drawing, mask and adjustment layers from the **+** menu, show/hide, lock, opacity, reorder, layer groups and layer masks. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
 - **Adjustment layers**: change everything below with effects: Gaussian Blur, Bloom, Brightness / Contrast, Hue / Saturation and Colour Tint. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
+- **Layer styles**: right-click a layer to give it a Drop Shadow, Inner Shadow, Outer Glow, Inner Glow or Colour Overlay. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
 - **Audio layers**: import MP3 or WAV and play it in sync with the animation. [Docs](https://rusting-animation.org/docs/timeline-and-layers)
 - **Frame tags**: name ranges of frames such as "walk" or "jump"; playback loops the tag. [Docs](https://rusting-animation.org/docs/frame-tags)
 - **Objects and motion tweens**: turn frames into a reusable object with its own animation, and tween it between keys. [Docs](https://rusting-animation.org/docs/objects)
