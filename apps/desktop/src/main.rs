@@ -25,8 +25,9 @@ use document::drawing::{Fill, ItemId, PaintItem, Stroke, VectorDrawing};
 use document::scene::BlendMode;
 use document::{MaskRole, RenderLayer};
 use renderer::{
-    CanvasFrame, CanvasRenderer, DrawListBuilder, Gpu, Mesh, OffscreenRenderer, StrokeDraw,
-    StrokeKey, Viewport, affine_matrix, fill_color, fill_gradient, stroke_color, transform_matrix,
+    CanvasFrame, CanvasRenderer, DrawList, DrawListBuilder, Gpu, Mesh, OffscreenRenderer,
+    StrokeDraw, StrokeKey, Viewport, affine_matrix, fill_color, fill_gradient, stroke_color,
+    transform_matrix,
 };
 use shell::Shell;
 use std::path::{Path, PathBuf};
@@ -86,7 +87,7 @@ struct PreviewState {
     size: (u32, u32),
     canvas_size: Vec2,
     background: Option<Rgba>,
-    draws: Vec<StrokeDraw>,
+    draws: DrawList,
     geometry_generation: u64,
 }
 
@@ -96,7 +97,7 @@ struct CanvasState {
     viewport: Viewport,
     size: (u32, u32),
     background: Option<Rgba>,
-    draws: Vec<StrokeDraw>,
+    draws: DrawList,
     geometry_generation: u64,
 }
 
@@ -482,11 +483,7 @@ fn prepare_preview(
 /// dragged are moved), the stroke being drawn, and the debug triangle.
 /// Export draws the same document content through the same
 /// [`DrawListBuilder::render_list`] rules, without the editor-only parts.
-fn collect_draws(
-    device: &wgpu::Device,
-    canvas: &mut CanvasRenderer,
-    shell: &Shell,
-) -> Vec<StrokeDraw> {
+fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &Shell) -> DrawList {
     let session = &shell.session;
     let doc = &session.document;
     let frame = session.current_frame();
@@ -564,7 +561,8 @@ fn collect_draws(
         .map(|l| (*l, false))
         .chain(overlay)
         .collect();
-    for (layer, is_overlay) in &layers {
+    for (i, (layer, is_overlay)) in layers.iter().enumerate() {
+        draws.adjustments(&list, i);
         draws.set_tint(is_overlay.then_some(ui::session::MASK_TINT));
         draws.set_layer(Some(layer.layer_id), layer.blend, layer.mask);
         let transform = affine_matrix(&layer.transform);
@@ -659,6 +657,9 @@ fn collect_draws(
                 }
             }
         }
+    }
+    if layers.len() == list.layers.len() {
+        draws.adjustments(&list, layers.len());
     }
     draws.set_tint(None);
     // The active layer shows nothing yet at this frame: draw the preview on top.

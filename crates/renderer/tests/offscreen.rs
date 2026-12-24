@@ -5,7 +5,7 @@
 
 use animation_core::{FrameIndex, Rgba, Vec2};
 use document::drawing::{DrawingContent, Fill, FillShape, Gradient, VectorDrawing};
-use document::scene::{BlendMode, MaskMode};
+use document::scene::{BlendMode, Effect, EffectKind, Layer, MaskMode};
 use document::timeline::Keyframe;
 use document::{CanvasAnchor, CanvasSize, Document};
 use renderer::{DrawListBuilder, OffscreenFrame, OffscreenRenderer, headless_device};
@@ -87,7 +87,7 @@ fn renders_document_at_scale_and_reads_back_pixels() {
     let mut builder = DrawListBuilder::new(&device, offscreen.stroke_cache_mut());
     builder.render_list(&doc.evaluate(FrameIndex(0)));
     let draws = builder.finish();
-    assert_eq!(draws.len(), 2, "hidden layer is excluded");
+    assert_eq!(draws.draws.len(), 2, "hidden layer is excluded");
 
     // Transparent background at 50%: 50x25 pixels, straight alpha.
     let pixels = offscreen
@@ -490,4 +490,131 @@ fn renders_an_imported_image_under_the_layers_strokes() {
         "fill on top: {:?}",
         pixel(&pixels, 1, 1)
     );
+}
+
+/// Adds a layer holding `fill`.
+fn add_fill(doc: &mut Document, fill: Fill) -> document::animation_core::LayerId {
+    let layer = doc.add_layer("L");
+    let mut drawing = VectorDrawing::new();
+    drawing.push_fill(fill);
+    let id = doc.add_drawing(DrawingContent::Vector(drawing));
+    doc.track_mut(layer)
+        .unwrap()
+        .set_key(FrameIndex(0), Keyframe::Drawing(id));
+    layer
+}
+
+/// Adds an adjustment layer on top.
+fn add_adjustment(doc: &mut Document, opacity: f32, kinds: &[EffectKind]) {
+    let mut layer = Layer::adjustment("A");
+    layer.opacity = opacity;
+    *layer.effects_mut().unwrap() = kinds.iter().copied().map(Effect::new).collect();
+    let top = doc.layers().len();
+    doc.insert_layer(top, layer);
+}
+
+fn blank(width: u32, height: u32) -> Document {
+    Document::new("T", CanvasSize { width, height })
+}
+
+fn render(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    doc: &Document,
+    scale: f32,
+    background: Option<Rgba>,
+) -> renderer::Pixels {
+    let mut offscreen = OffscreenRenderer::new(device);
+    let mut builder = DrawListBuilder::new(device, offscreen.stroke_cache_mut());
+    builder.render_list(&doc.evaluate(FrameIndex(0)));
+    let strokes = builder.finish();
+    let frame = OffscreenFrame {
+        canvas_size: (doc.canvas.width, doc.canvas.height),
+        scale,
+        background,
+        strokes: &strokes,
+    };
+    offscreen.render(device, queue, &frame).unwrap()
+}
+
+#[test]
+fn colour_effects_change_what_is_below_and_nothing_above() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let red = Rgba::rgb(1.0, 0.0, 0.0);
+    let grey = Rgba::rgb(0.2158605, 0.2158605, 0.2158605); // sRGB 128
+    let hue = |hue, saturation, lightness| EffectKind::HueSaturation {
+        hue,
+        saturation,
+        lightness,
+    };
+    let light = |brightness, contrast| EffectKind::BrightnessContrast {
+        brightness,
+        contrast,
+    };
+    let tint = |amount| EffectKind::Tint {
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        amount,
+    };
+    for (color, opacity, kinds, expected) in [
+        (red, 1.0, vec![hue(120.0, 0.0, 0.0)], [0, 255, 0, 255]),
+        (red, 1.0, vec![hue(0.0, -1.0, 0.0)], [54, 54, 54, 255]),
+        (red, 1.0, vec![hue(0.0, 0.0, 1.0)], [255, 255, 255, 255]),
+        (red, 1.0, vec![hue(0.0, 0.0, -1.0)], [0, 0, 0, 255]),
+        (grey, 1.0, vec![light(0.2, 0.0)], [179, 179, 179, 255]),
+        (grey, 1.0, vec![light(0.2, 1.0)], [255, 255, 255, 255]),
+        (red, 1.0, vec![light(0.0, -1.0)], [128, 128, 128, 255]),
+        (red, 1.0, vec![tint(1.0)], [0, 0, 255, 255]),
+        (red, 0.5, vec![tint(1.0)], [188, 0, 188, 255]),
+        // Effects run first to last.
+        (
+            red,
+            1.0,
+            vec![tint(1.0), hue(120.0, 0.0, 0.0)],
+            [255, 0, 0, 255],
+        ),
+        // Starting values change nothing.
+        (
+            red,
+            1.0,
+            vec![light(0.0, 0.0), hue(0.0, 0.0, 0.0), tint(0.0)],
+            [255, 0, 0, 255],
+        ),
+    ] {
+        let mut doc = blank(30, 10);
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::ZERO, Vec2::new(20.0, 10.0), color),
+        );
+        add_adjustment(&mut doc, opacity, &kinds);
+        // A layer above, over the second third.
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::new(10.0, 0.0), Vec2::new(20.0, 10.0), red),
+        );
+        let pixels = render((&device, &queue), &doc, 1.0, None);
+        let at = |x| pixel(&pixels, x, 5);
+        assert!(close(at(5), expected), "{kinds:?}: {:?}", at(5));
+        assert!(close(at(15), [255, 0, 0, 255]), "above: {:?}", at(15));
+        assert_eq!(at(25), [0, 0, 0, 0], "empty stays empty");
+    }
+}
+
+#[test]
+fn an_adjustment_changes_the_background_colour() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut doc = blank(10, 10);
+    let kind = EffectKind::HueSaturation {
+        hue: 120.0,
+        saturation: 0.0,
+        lightness: 0.0,
+    };
+    add_adjustment(&mut doc, 1.0, &[kind]);
+    let red = Some(Rgba::rgb(1.0, 0.0, 0.0));
+    let pixels = render((&device, &queue), &doc, 1.0, red);
+    assert!(close(pixel(&pixels, 5, 5), [0, 255, 0, 255]));
 }

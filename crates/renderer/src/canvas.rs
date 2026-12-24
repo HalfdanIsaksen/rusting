@@ -7,7 +7,8 @@
 use crate::canvas_target::{
     CANVAS_DEPTH_FORMAT, CANVAS_RENDER_FORMAT, CANVAS_SAMPLE_COUNT, CanvasTarget,
 };
-use crate::draw_list::{fill_color, fill_gradient, stroke_color};
+use crate::draw_list::{Adjustment, DrawList, fill_color, fill_gradient, stroke_color};
+use crate::effects::{Area, Effects};
 use crate::mesh::MeshSource;
 use crate::stroke_cache::{
     BrushTexture, DEFAULT_MAX_UNUSED_RENDERS, DecodedImage, ImageTexture, MeshId, StrokeCache,
@@ -126,12 +127,12 @@ pub(crate) fn grain_seed(stroke: StrokeId) -> f32 {
 }
 
 /// Everything drawn on the canvas for one render.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CanvasFrame<'a> {
     /// Canvas fill colour; `None` draws a transparency checkerboard.
     pub background: Option<Rgba>,
-    /// Strokes, bottom to top.
-    pub strokes: &'a [StrokeDraw],
+    /// Strokes and adjustments, bottom to top.
+    pub strokes: &'a DrawList,
 }
 
 /// The layer-to-document transform as a matrix (scale, then rotate, then translate).
@@ -200,6 +201,8 @@ pub struct CanvasRenderer {
     /// Repeats, for the grain.
     grain_sampler: wgpu::Sampler,
     strokes: StrokeCache,
+    /// Made the first time a frame has an adjustment layer.
+    effects: Option<Effects>,
     /// Whether renders leave unused meshes in the cache (see
     /// [`Self::keep_unused_meshes`]).
     keep_unused: bool,
@@ -416,6 +419,7 @@ impl CanvasRenderer {
             brush_layout,
             grain_sampler,
             strokes: StrokeCache::new(),
+            effects: None,
             keep_unused: false,
             style: CanvasStyle::default(),
         }
@@ -618,7 +622,8 @@ impl CanvasRenderer {
             0,
             &u.finish(STROKE_GLOBALS_SIZE),
         );
-        self.write_draws(device, queue, frame.strokes);
+        let draws = &frame.strokes.draws;
+        self.write_draws(device, queue, draws);
         self.upload_textures(device, queue);
         self.upload_brushes(device, queue);
 
@@ -633,32 +638,64 @@ impl CanvasRenderer {
         };
         // Strokes are clipped to the canvas.
         let scissor = scissor(rect_min, rect_max, (width, height));
-        let groups = match scissor {
-            Some(_) => blend_groups(frame.strokes),
+        let steps = match scissor {
+            Some(_) => steps(frame.strokes),
             None => Vec::new(),
         };
-        // Each group composites from one canvas texture into the other;
-        // start where the last composite lands in the resolved texture.
+        let adjusted = steps.iter().any(|s| matches!(s, Step::Adjust(_)));
+        if adjusted {
+            let size = (width, height);
+            self.effects
+                .get_or_insert_with(|| Effects::new(device, size))
+                .resize(device, size);
+        }
+        // Effects must not reach the workspace and checkerboard, which are
+        // not part of the picture: the artwork is then composited on its
+        // own and goes over them last.
+        let apart = adjusted && chrome == Chrome::Editor;
+        // Each step composites from one canvas texture into the other;
+        // start where the last one lands in the resolved texture.
         let canvases = [
             self.target.resolve_view().clone(),
             self.target.scratch_view().clone(),
         ];
-        let mut current = groups.len() % 2;
+        let mut current = (steps.len() + usize::from(apart)) % 2;
 
-        let mut pass = self.begin_msaa_pass(encoder, &canvases[current], clear);
-        if chrome == Chrome::Editor {
-            pass.set_pipeline(&self.frame.pipeline);
-            pass.set_bind_group(0, &self.frame.bind_group, &[]);
-            pass.draw(0..4, 0..1);
+        let has_background = frame.background.is_some();
+        if apart {
+            let into = &canvases[current];
+            self.draw_base(
+                encoder,
+                into,
+                wgpu::Color::TRANSPARENT,
+                false,
+                has_background,
+            );
+        } else {
+            let editor = chrome == Chrome::Editor;
+            let into = &canvases[current];
+            self.draw_base(encoder, into, clear, editor, editor || has_background);
         }
-        if chrome == Chrome::Editor || frame.background.is_some() {
-            pass.set_pipeline(&self.background.pipeline);
-            pass.set_bind_group(0, &self.background.bind_group, &[]);
-            pass.draw(0..4, 0..1);
-        }
-        drop(pass);
 
-        for group in groups {
+        for step in steps {
+            let group = match step {
+                Step::Group(group) => group,
+                Step::Adjust(adjustment) => {
+                    if let Some(effects) = &self.effects {
+                        effects.adjust(
+                            device,
+                            encoder,
+                            Area::new(rect_min, rect_max, (width, height)),
+                            &adjustment.effects,
+                            adjustment.opacity,
+                            &canvases[current],
+                            &canvases[1 - current],
+                        );
+                    }
+                    current = 1 - current;
+                    continue;
+                }
+            };
             if let Some((_, mask)) = &group.mask {
                 let mut pass = self.begin_msaa_pass(
                     encoder,
@@ -668,62 +705,106 @@ impl CanvasRenderer {
                 if let Some((sx, sy, sw, sh)) = scissor {
                     pass.set_scissor_rect(sx, sy, sw, sh);
                 }
-                self.draw_range(&mut pass, frame.strokes, mask.clone());
+                self.draw_range(&mut pass, draws, mask.clone());
             }
             let mut pass =
                 self.begin_msaa_pass(encoder, self.target.layer_view(), wgpu::Color::TRANSPARENT);
             if let Some((sx, sy, sw, sh)) = scissor {
                 pass.set_scissor_rect(sx, sy, sw, sh);
             }
-            self.draw_range(&mut pass, frame.strokes, group.range.clone());
+            self.draw_range(&mut pass, draws, group.range.clone());
             drop(pass);
 
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("composite"),
-                layout: &self.composite_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&canvases[current]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(self.target.layer_view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(self.target.mask_view()),
-                    },
-                ],
-            });
-            current = 1 - current;
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &canvases[current],
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
             let mask = match group.mask {
                 None => 0,
                 Some((false, _)) => 1,
                 Some((true, _)) => 2,
             };
-            pass.set_pipeline(
+            self.draw_composite(
+                device,
+                encoder,
                 &self.composite[mask * BlendMode::ALL.len() + blend_index(group.blend)],
+                [
+                    &canvases[current],
+                    self.target.layer_view(),
+                    self.target.mask_view(),
+                ],
+                &canvases[1 - current],
             );
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            current = 1 - current;
+        }
+        if apart {
+            // The mask texture is free again: use it for the workspace.
+            let base = self.target.mask_view();
+            self.draw_base(encoder, base, clear, true, !has_background);
+            self.draw_composite(
+                device,
+                encoder,
+                &self.composite[blend_index(BlendMode::Normal)],
+                [base, &canvases[current], self.target.layer_view()],
+                &canvases[1 - current],
+            );
         }
         if !self.keep_unused {
             self.strokes.evict_unused(DEFAULT_MAX_UNUSED_RENDERS);
         }
+    }
+
+    /// Clears `into` to `clear` and draws the canvas's shadow and outline
+    /// (`frame`) and its background colour or checkerboard (`background`).
+    fn draw_base(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        into: &wgpu::TextureView,
+        clear: wgpu::Color,
+        frame: bool,
+        background: bool,
+    ) {
+        let mut pass = self.begin_msaa_pass(encoder, into, clear);
+        for (draw, quad) in [(frame, &self.frame), (background, &self.background)] {
+            if draw {
+                pass.set_pipeline(&quad.pipeline);
+                pass.set_bind_group(0, &quad.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+    }
+
+    /// Composites a layer over a backdrop into `target`. `textures` are the
+    /// backdrop, the layer and its mask.
+    fn draw_composite(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        textures: [&wgpu::TextureView; 3],
+        target: &wgpu::TextureView,
+    ) {
+        let mut binding = 0..;
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite"),
+            layout: &self.composite_layout,
+            entries: &textures.map(|view| wgpu::BindGroupEntry {
+                binding: binding.next().unwrap_or_default(),
+                resource: wgpu::BindingResource::TextureView(view),
+            }),
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Draws `strokes[range]` into `pass`.
@@ -1026,6 +1107,36 @@ struct Group {
     /// For masked draws: whether the mask is inverted, and the mask's draws
     /// (possibly none: an empty mask).
     mask: Option<(bool, Range<usize>)>,
+}
+
+/// One change to the canvas below it.
+#[derive(Clone, Debug, PartialEq)]
+enum Step<'a> {
+    Group(Group),
+    Adjust(&'a Adjustment),
+}
+
+/// The groups of `list`'s draws with its adjustments between them.
+fn steps(list: &DrawList) -> Vec<Step<'_>> {
+    let mut steps = Vec::new();
+    let mut start = 0;
+    let mut add_groups = |steps: &mut Vec<Step<'_>>, end: usize| {
+        let shift = |r: Range<usize>| r.start + start..r.end + start;
+        steps.extend(blend_groups(&list.draws[start..end]).into_iter().map(|g| {
+            Step::Group(Group {
+                range: shift(g.range),
+                blend: g.blend,
+                mask: g.mask.map(|(inverted, m)| (inverted, shift(m))),
+            })
+        }));
+        start = end;
+    };
+    for adjustment in &list.adjustments {
+        add_groups(&mut steps, adjustment.at);
+        steps.push(Step::Adjust(adjustment));
+    }
+    add_groups(&mut steps, list.draws.len());
+    steps
 }
 
 /// Splits draws into groups composited one at a time: a run of Normal draws

@@ -5,7 +5,8 @@
 //! but rendered at `canvas size × scale` with no workspace, shadow, outline
 //! or checkerboard.
 
-use crate::canvas::{CanvasFrame, CanvasRenderer, StrokeDraw};
+use crate::canvas::{CanvasFrame, CanvasRenderer};
+use crate::draw_list::DrawList;
 use crate::gpu::RendererError;
 use crate::stroke_cache::StrokeCache;
 use crate::viewport::Viewport;
@@ -22,7 +23,7 @@ pub struct OffscreenFrame<'a> {
     /// Canvas colour; `None` leaves the background transparent.
     pub background: Option<Rgba>,
     /// What to draw, bottom to top (see [`crate::DrawListBuilder`]).
-    pub strokes: &'a [StrokeDraw],
+    pub strokes: &'a DrawList,
 }
 
 /// Pixels read back from the GPU: straight (not premultiplied) alpha,

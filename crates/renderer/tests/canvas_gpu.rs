@@ -104,7 +104,7 @@ fn renders_workspace_background_and_strokes() {
         &viewport,
         &CanvasFrame {
             background: Some(Rgba::rgb(1.0, 0.0, 0.0)),
-            strokes: &draws,
+            strokes: &draws.to_vec().into(),
         },
     );
     queue.submit([encoder.finish()]);
@@ -151,7 +151,10 @@ fn transparent_background_draws_checkerboard() {
         &queue,
         &mut encoder,
         &viewport,
-        &CanvasFrame::default(),
+        &CanvasFrame {
+            background: None,
+            strokes: &Default::default(),
+        },
     );
     queue.submit([encoder.finish()]);
     let pixels = read_pixels(&device, &queue, &canvas);
@@ -226,7 +229,7 @@ fn translucent_stroke_covers_each_pixel_once() {
         &viewport,
         &CanvasFrame {
             background: Some(Rgba::WHITE),
-            strokes: &draws,
+            strokes: &draws.to_vec().into(),
         },
     );
     queue.submit([encoder.finish()]);
@@ -252,4 +255,53 @@ fn translucent_stroke_covers_each_pixel_once() {
         second[0] + 20 < single[0],
         "a later stroke still blends on top: {second:?} vs {single:?}"
     );
+}
+
+#[test]
+fn adjustments_leave_the_workspace_and_checkerboard_alone() {
+    use document::scene::{Effect, EffectKind};
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut canvas = CanvasRenderer::new(&device);
+    let viewport = Viewport::new(Vec2::new(100.0, 50.0), Vec2::new(200.0, 100.0), 1.0);
+    canvas.resize(&device, 200, 100);
+    let mut render = |background, adjustments| {
+        let list = renderer::DrawList {
+            draws: Vec::new(),
+            adjustments,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let frame = CanvasFrame {
+            background,
+            strokes: &list,
+        };
+        canvas.render(&device, &queue, &mut encoder, &viewport, &frame);
+        queue.submit([encoder.finish()]);
+        read_pixels(&device, &queue, &canvas)
+    };
+    let white = |at| renderer::Adjustment {
+        at,
+        opacity: 1.0,
+        effects: vec![Effect::new(EffectKind::HueSaturation {
+            hue: 0.0,
+            saturation: 0.0,
+            lightness: 1.0,
+        })],
+    };
+    // Nothing is drawn, so an adjustment changes nothing you can see.
+    let plain = render(None, Vec::new());
+    for adjusted in [
+        render(None, vec![white(0)]),
+        render(None, vec![white(0), white(0)]),
+    ] {
+        let same = plain.iter().zip(&adjusted).all(|(a, b)| close(*a, *b));
+        assert!(same, "checkerboard, shadow and workspace stay");
+    }
+    // The background colour is part of the picture; the workspace is not.
+    let red = Some(Rgba::rgb(1.0, 0.0, 0.0));
+    let adjusted = render(red, vec![white(0)]);
+    assert!(close(adjusted[50 * 200 + 100], [255; 4]));
+    assert!(close(adjusted[5 * 200 + 5], plain[5 * 200 + 5]));
 }

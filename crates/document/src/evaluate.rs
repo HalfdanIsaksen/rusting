@@ -12,7 +12,7 @@ use animation_core::glam::Affine2;
 use animation_core::{FrameIndex, LayerId, SymbolId, Vec2};
 use drawing::VectorDrawing;
 use drawing::select::rect_union;
-use scene::{BlendMode, MaskMode};
+use scene::{BlendMode, Effect, LayerKind, MaskMode};
 use timeline::{InstanceKey, Keyframe, Track};
 
 /// How deep symbols may nest inside each other. Deeper instances (only
@@ -63,6 +63,18 @@ pub enum MaskRole {
     },
 }
 
+/// A visible adjustment layer (ADR-028): its effects change everything
+/// below it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderAdjustment<'a> {
+    /// How many of [`RenderList::layers`] are below it.
+    pub at: usize,
+    /// Layer opacity times its group's: how much of the effects shows.
+    pub opacity: f32,
+    /// The effects, first to last. At least one is switched on.
+    pub effects: &'a [Effect],
+}
+
 /// What to draw for one frame, bottom-to-top. Hidden layers (or layers in a
 /// hidden group), audio layers and layers with no exposed drawing are left
 /// out.
@@ -70,6 +82,8 @@ pub enum MaskRole {
 pub struct RenderList<'a> {
     /// Layers in back-to-front order.
     pub layers: Vec<RenderLayer<'a>>,
+    /// Adjustment layers in back-to-front order.
+    pub adjustments: Vec<RenderAdjustment<'a>>,
 }
 
 impl RenderList<'_> {
@@ -116,11 +130,24 @@ impl Document {
     pub fn evaluate(&self, frame: FrameIndex) -> RenderList<'_> {
         let stack = self.layers();
         let mut layers = Vec::new();
-        // Audio layers make no picture (ADR-020).
-        for layer in stack
-            .iter()
-            .filter(|layer| layer.kind.is_drawing() && stack.is_visible(layer.id))
-        {
+        let mut adjustments = Vec::new();
+        for layer in stack.iter().filter(|layer| stack.is_visible(layer.id)) {
+            match &layer.kind {
+                LayerKind::Drawing => {}
+                // Audio layers make no picture (ADR-020).
+                LayerKind::Audio(_) => continue,
+                LayerKind::Adjustment(effects) => {
+                    let opacity = stack.effective_opacity(layer.id);
+                    if opacity > 0.0 && effects.iter().any(|e| e.enabled) {
+                        adjustments.push(RenderAdjustment {
+                            at: layers.len(),
+                            opacity,
+                            effects,
+                        });
+                    }
+                    continue;
+                }
+            }
             let Some(track) = self.track(layer.id) else {
                 continue;
             };
@@ -149,7 +176,10 @@ impl Document {
             };
             self.push_exposed(track, frame, context, &mut layers);
         }
-        RenderList { layers }
+        RenderList {
+            layers,
+            adjustments,
+        }
     }
 
     /// What one object shows at its own `frame`, at the identity placement
@@ -179,7 +209,10 @@ impl Document {
             };
             self.push_instance(&key, 0, context, &mut layers);
         }
-        RenderList { layers }
+        RenderList {
+            layers,
+            adjustments: Vec::new(),
+        }
     }
 
     /// Document-space bounds of the object shown on `layer` at `frame`
@@ -199,7 +232,11 @@ impl Document {
             mask: MaskRole::None,
         };
         self.push_instance(&key, frame.0 - at.0, context, &mut layers);
-        RenderList { layers }.bounds()
+        RenderList {
+            layers,
+            adjustments: Vec::new(),
+        }
+        .bounds()
     }
 
     /// Pushes what `track` shows at `frame`.
@@ -322,6 +359,47 @@ mod tests {
 
         d.move_layer(top, 0);
         assert_eq!(ids(&d, 0), [top, bottom]);
+    }
+
+    #[test]
+    fn adjustments_know_the_layers_below_them() {
+        use scene::EffectKind;
+        let mut d = Document::new(
+            "T",
+            CanvasSize {
+                width: 10,
+                height: 10,
+            },
+        );
+        for name in ["bottom", "top"] {
+            let layer = d.add_layer(name);
+            let drawing = d.add_drawing(DrawingContent::default());
+            d.track_mut(layer)
+                .unwrap()
+                .set_key(FrameIndex(0), Keyframe::Drawing(drawing));
+        }
+        let mut layer = Layer::adjustment("look");
+        layer.opacity = 0.5;
+        let id = layer.id;
+        d.insert_layer(1, layer);
+        assert!(
+            d.evaluate(FrameIndex(0)).adjustments.is_empty(),
+            "no effects"
+        );
+        let effect = Effect::new(EffectKind::GaussianBlur { radius: 3.0 });
+        *d.layer_mut(id).unwrap().effects_mut().unwrap() = vec![effect];
+        let list = d.evaluate(FrameIndex(0));
+        assert_eq!(list.layers.len(), 2);
+        let found: Vec<_> = list.adjustments.iter().map(|a| (a.at, a.opacity)).collect();
+        assert_eq!(found, [(1, 0.5)]);
+        d.layer_mut(id).unwrap().effects_mut().unwrap()[0].enabled = false;
+        assert!(
+            d.evaluate(FrameIndex(0)).adjustments.is_empty(),
+            "switched off"
+        );
+        d.layer_mut(id).unwrap().effects_mut().unwrap()[0].enabled = true;
+        d.layer_mut(id).unwrap().visible = false;
+        assert!(d.evaluate(FrameIndex(0)).adjustments.is_empty(), "hidden");
     }
 
     #[test]
