@@ -176,12 +176,13 @@ impl ConvertToSymbol {
         self.layer_id
     }
 
-    /// The given layers that are audio layers, which the conversion skips.
-    pub fn skipped_audio_layers(doc: &Document, layers: &[LayerId]) -> Vec<LayerId> {
+    /// The given layers that are not drawing layers (audio and adjustment
+    /// layers), which the conversion skips.
+    pub fn skipped_layers(doc: &Document, layers: &[LayerId]) -> Vec<LayerId> {
         layers
             .iter()
             .copied()
-            .filter(|&id| doc.layers().get(id).is_some_and(|l| l.is_audio()))
+            .filter(|&id| doc.layers().get(id).is_some_and(|l| !l.kind.is_drawing()))
             .collect()
     }
 
@@ -193,9 +194,10 @@ impl ConvertToSymbol {
         }
         frame_in_range(doc, start)?;
         let stack = doc.layers();
-        let skipped = Self::skipped_audio_layers(doc, &self.layers);
+        let skipped = Self::skipped_layers(doc, &self.layers);
         if skipped.len() == self.layers.len() {
-            return Err(CommandError::AudioLayer);
+            return super::drawing_layer(doc, self.layers[0])
+                .and(Err(CommandError::NothingToConvert));
         }
         let mut layers = Vec::new();
         for &id in self.layers.iter().filter(|id| !skipped.contains(id)) {
@@ -291,6 +293,14 @@ impl ConvertToSymbol {
         let mut layer = layer;
         layer.id = self.layer_id;
         layer.transform = document::scene::Transform2D::IDENTITY;
+        // Styles don't show inside an object, so a layer converted on its
+        // own keeps them on the object's layer.
+        if let [(_, only)] = layers[..] {
+            layer.styles = stack
+                .get(only)
+                .map(|l| l.styles.clone())
+                .unwrap_or_default();
+        }
         let mut track = Track::new();
         track.set_key(start, Keyframe::Instance(InstanceKey::new(symbol.id)));
         if end.0 < doc.frame_count {
@@ -436,6 +446,10 @@ impl ConvertItemsToSymbol {
 
         let (mut layer, index) = object_layer(doc, &name, self.layer)?;
         layer.id = self.layer_id;
+        // The items keep their look: styles don't show inside an object.
+        if let Some(source) = doc.layers().get(self.layer) {
+            layer.styles = source.styles.clone();
+        }
         let mut track = Track::new();
         let key =
             InstanceKey::new(symbol.id).with_transform(InstanceTransform::from_translation(centre));
@@ -1613,10 +1627,7 @@ mod tests {
             let clip = *d.layers().get(song).unwrap().audio_clip().unwrap();
             let range = FrameRange::new(FrameIndex(0), FrameIndex(6));
             let layers = vec![a, song, b];
-            assert_eq!(
-                ConvertToSymbol::skipped_audio_layers(&d, &layers),
-                vec![song]
-            );
+            assert_eq!(ConvertToSymbol::skipped_layers(&d, &layers), vec![song]);
             let cmd = ConvertToSymbol::new(layers, range);
             let symbol = cmd.symbol_id();
             let mut h = History::new();

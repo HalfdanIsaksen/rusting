@@ -1,8 +1,10 @@
 //! The egui panels around the canvas.
 
+mod adjustment;
 mod brush_editor;
 mod dialogs;
 pub mod dock;
+mod layer_styles;
 mod layers;
 pub mod library;
 mod menu;
@@ -53,6 +55,7 @@ pub fn show(
     session.panels = layout;
 
     brush_editor::show(ui.ctx(), session);
+    layer_styles::show(ui.ctx(), session);
     dialogs::show(ui.ctx(), session);
     resize_canvas::show(ui.ctx(), session);
 }

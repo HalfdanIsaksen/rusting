@@ -64,13 +64,21 @@ impl Renaming {
 /// A header button's action.
 #[derive(Clone, Copy)]
 enum Action {
-    Add,
+    Add(NewLayer),
     Group,
     Ungroup,
     Duplicate,
     Remove,
     Raise,
     Lower,
+}
+
+/// The kinds of layer the + menu adds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewLayer {
+    Drawing,
+    Mask,
+    Adjustment,
 }
 
 /// What a click on a row's name selects.
@@ -193,7 +201,9 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             commands.push(Box::new(command.in_gesture(gesture)));
         }
 
-        if let RowKind::Layer(id) = row.kind {
+        if let RowKind::Layer(id) = row.kind
+            && !row.adjustment
+        {
             let mut blend = row.blend;
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(blend_rect.shrink2(vec2(3.0, 1.0))),
@@ -312,7 +322,19 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             name_rect.min.x = mask_rect.right() + 2.0;
         }
 
-        if row.audio {
+        if let (true, RowKind::Layer(id)) = (row.styled, row.kind) {
+            let fx_rect = Rect::from_center_size(
+                Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
+                vec2(ICON_SIZE + 4.0, ROW_HEIGHT),
+            );
+            let tip = "Change the layer's styles";
+            if icon_button(ui, fx_rect, ("row_fx", id), icons::fx, true, false, tip) {
+                session.layer_styles = Some(id);
+            }
+            name_rect.min.x = fx_rect.right() + 2.0;
+        }
+
+        if row.audio || row.adjustment {
             let speaker_rect = Rect::from_center_size(
                 Pos2::new(name_rect.left() + 9.0, name_rect.center().y),
                 vec2(ICON_SIZE, ICON_SIZE),
@@ -322,7 +344,11 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             } else {
                 visuals.text_color().gamma_multiply(0.4)
             };
-            icons::speaker(&painter, speaker_rect, color);
+            if row.audio {
+                icons::speaker(&painter, speaker_rect, color);
+            } else {
+                icons::sliders(&painter, speaker_rect, color);
+            }
             name_rect.min.x = speaker_rect.right() + 2.0;
         }
 
@@ -398,17 +424,34 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
             }
             if let RowKind::Layer(id) = row.kind {
                 response.context_menu(|ui| {
-                    // Objects hold no sound (ADR-020).
+                    // Objects hold no sound or effects (ADR-020, ADR-028).
                     if ui
-                        .add_enabled(!row.audio, egui::Button::new("Convert to Object"))
+                        .add_enabled(
+                            !row.audio && !row.adjustment,
+                            egui::Button::new("Convert to Object"),
+                        )
                         .on_hover_text(
                             "Turn the selected layers (and the selected frames, or all \
                              frames) into an object in the Library",
                         )
-                        .on_disabled_hover_text("Audio layers can't go inside an object")
+                        .on_disabled_hover_text("Only drawing layers can go inside an object")
                         .clicked()
                     {
                         convert = Some(id);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            !row.audio && !row.adjustment && row.mask.is_none(),
+                            egui::Button::new("Layer Styles…"),
+                        )
+                        .on_hover_text(
+                            "Add a shadow, a glow or a colour to everything on the layer",
+                        )
+                        .on_disabled_hover_text("Only drawing layers that aren't masks show styles")
+                        .clicked()
+                    {
+                        session.layer_styles = Some(id);
                         ui.close();
                     }
                     ui.separator();
@@ -558,7 +601,7 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
     let index = active.and_then(|id| layers.index_of(id));
     let active_group = active.and_then(|id| layers.get(id)).and_then(|l| l.group);
     match (action, active, index) {
-        (Some(Action::Add), _, _) => add_layer(session, index),
+        (Some(Action::Add(kind)), _, _) => add_layer(session, index, kind),
         (Some(Action::Group), _, _) => group_layers(session),
         (Some(Action::Ungroup), _, _) => {
             if let Some(g) = active_group {
@@ -651,13 +694,10 @@ fn header_controls(
         .active_layer
         .and_then(|id| layers.get(id))
         .is_some_and(|l| l.group.is_some());
-    let buttons: [(IconFn, &str, bool, Action); 7] = [
-        (
-            icons::plus,
-            "Add a layer above the active one",
-            true,
-            Action::Add,
-        ),
+    let can_mask = index
+        .and_then(|i| layers.iter().nth(i))
+        .is_some_and(|l| l.kind.is_drawing() && l.mask.is_none());
+    let buttons: [(IconFn, &str, bool, Action); 6] = [
         (
             icons::group_layers,
             "Group the selected layers into a folder",
@@ -695,7 +735,52 @@ fn header_controls(
             Action::Lower,
         ),
     ];
-    let mut x = header.right() - BUTTON_WIDTH * buttons.len() as f32 - 2.0;
+    let mut x = header.right() - BUTTON_WIDTH * (buttons.len() + 1) as f32 - 2.0;
+    let add_rect = Rect::from_min_size(
+        Pos2::new(x, header.top()),
+        vec2(BUTTON_WIDTH, header.height()),
+    );
+    let add = icon_response(
+        ui,
+        add_rect,
+        "layers_add",
+        icons::plus,
+        true,
+        false,
+        "Add a layer above the active one",
+    );
+    egui::Popup::menu(&add).show(|ui| {
+        for (kind, enabled, label, tip) in [
+            (
+                NewLayer::Drawing,
+                true,
+                "Drawing Layer",
+                "A layer to draw on",
+            ),
+            (
+                NewLayer::Mask,
+                can_mask,
+                "Mask Layer",
+                "Its paint decides where the active layer shows; its own artwork is not shown",
+            ),
+            (
+                NewLayer::Adjustment,
+                true,
+                "Adjustment Layer",
+                "Holds effects that change everything below it",
+            ),
+        ] {
+            if ui
+                .add_enabled(enabled, egui::Button::new(label))
+                .on_hover_text(tip)
+                .on_disabled_hover_text("Select a drawing layer that isn't a mask itself first")
+                .clicked()
+            {
+                *action = Some(Action::Add(kind));
+            }
+        }
+    });
+    x += BUTTON_WIDTH;
     for (i, (icon, tip, enabled, act)) in buttons.into_iter().enumerate() {
         let rect = Rect::from_min_size(
             Pos2::new(x, header.top()),
@@ -745,8 +830,7 @@ fn opacity_field(
     changed.then_some((percent / 100.0, gesture))
 }
 
-/// A clickable icon in `rect`. `strong` draws it at full contrast, otherwise
-/// it is a little dimmed (an "off" toggle). Returns whether it was clicked.
+/// [`icon_response`], returning only whether it was clicked.
 fn icon_button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -756,6 +840,20 @@ fn icon_button(
     strong: bool,
     tip: &str,
 ) -> bool {
+    icon_response(ui, rect, id, icon, enabled, strong, tip).clicked()
+}
+
+/// A clickable icon in `rect`. `strong` draws it at full contrast, otherwise
+/// it is a little dimmed (an "off" toggle).
+fn icon_response(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    icon: IconFn,
+    enabled: bool,
+    strong: bool,
+    tip: &str,
+) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -776,8 +874,7 @@ fn icon_button(
     }
     let icon_rect = Rect::from_center_size(rect.center(), vec2(ICON_SIZE, ICON_SIZE));
     icon(&ui.painter_at(rect), icon_rect, color);
-    let response = response.on_hover_text(tip);
-    enabled && response.clicked()
+    response.on_hover_text(tip)
 }
 
 /// The gap between rows nearest `y`: 0 is above the first row, `count` below
@@ -863,26 +960,37 @@ fn group_drop(stack: &LayerStack, rows: &[Row], g: GroupId, slot: usize) -> Opti
 
 /// Adds a layer just above `above` (or on top), in the same group, as one
 /// undo step, and selects it.
-fn add_layer(session: &mut Session, above: Option<usize>) {
+fn add_layer(session: &mut Session, above: Option<usize>, kind: NewLayer) {
     let layers = session.document.layers();
-    let name = unique_name("Layer", layers.iter().map(|l| l.name.as_str()));
-    let add = AddLayer::new(name);
+    let base = match kind {
+        NewLayer::Drawing => "Layer",
+        NewLayer::Mask => "Mask",
+        NewLayer::Adjustment => "Adjustment",
+    };
+    let name = unique_name(base, layers.iter().map(|l| l.name.as_str()));
+    let add = if kind == NewLayer::Adjustment {
+        AddLayer::adjustment(name)
+    } else {
+        AddLayer::new(name)
+    };
     let id = add.layer_id();
     let top = layers.len();
     let group = above
         .and_then(|i| layers.iter().nth(i))
         .and_then(|l| l.group);
-    let command: Box<dyn Command> = match above {
-        Some(i) if i + 1 < top || group.is_some() => Box::new(Batch::new(
-            "Add Layer",
-            vec![
-                Box::new(add),
-                Box::new(MoveLayer::into_group(id, i + 1, group)),
-            ],
-        )),
-        _ => Box::new(add),
-    };
-    if session.execute(command).is_ok() {
+    let mut commands: Vec<Box<dyn Command>> = vec![Box::new(add)];
+    if let Some(i) = above
+        && (i + 1 < top || group.is_some())
+    {
+        commands.push(Box::new(MoveLayer::into_group(id, i + 1, group)));
+    }
+    if kind == NewLayer::Mask {
+        commands.push(Box::new(SetLayerMask::new(id, Some(MaskMode::Normal))));
+    }
+    if session
+        .execute(Box::new(Batch::new("Add Layer", commands)))
+        .is_ok()
+    {
         session.select_layer(id);
     }
 }
@@ -1038,7 +1146,7 @@ mod tests {
         let (mut s, ids, g) = stack(true);
         let g = g.unwrap();
         s.select_layer(ids[1]);
-        add_layer(&mut s, Some(1));
+        add_layer(&mut s, Some(1), NewLayer::Drawing);
         let new = s.state.active_layer.unwrap();
         assert_eq!(s.document.layers().get(new).unwrap().group, Some(g));
         assert_eq!(s.document.layers().index_of(new), Some(2));
@@ -1076,7 +1184,7 @@ mod tests {
     fn duplicate_and_remove_act_on_the_selection_in_one_step() {
         let mut s = Session::new();
         let bottom = s.state.active_layer.unwrap();
-        add_layer(&mut s, Some(0));
+        add_layer(&mut s, Some(0), NewLayer::Drawing);
         let top = s.state.active_layer.unwrap();
         s.toggle_layer_selected(bottom);
         assert_eq!(s.state.active_layer, Some(bottom));
@@ -1108,10 +1216,10 @@ mod tests {
     fn add_layer_goes_above_active_in_one_step() {
         let mut s = Session::new();
         let bottom = s.state.active_layer.unwrap();
-        add_layer(&mut s, Some(0));
+        add_layer(&mut s, Some(0), NewLayer::Drawing);
         let top = s.state.active_layer.unwrap();
         s.select_layer(bottom);
-        add_layer(&mut s, Some(0));
+        add_layer(&mut s, Some(0), NewLayer::Drawing);
         let middle = s.state.active_layer.unwrap();
         let order: Vec<_> = s.document.layers().iter().map(|l| l.id).collect();
         assert_eq!(order, [bottom, middle, top]);
@@ -1123,6 +1231,34 @@ mod tests {
                 .map(|id| s.document.layers().get(id).is_some()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn adding_a_mask_layer_masks_the_active_layer_in_one_step() {
+        let mut s = Session::new();
+        let art = s.state.active_layer.unwrap();
+        add_layer(&mut s, Some(0), NewLayer::Mask);
+        let mask = s.state.active_layer.unwrap();
+        let layers = s.document.layers();
+        assert_eq!(layers.get(mask).unwrap().name, "Mask 1");
+        assert_eq!(layers.mask_target(mask).map(|l| l.id), Some(art));
+        s.undo();
+        assert_eq!(s.document.layers().len(), 1);
+    }
+
+    #[test]
+    fn an_adjustment_layer_goes_above_the_active_one() {
+        let mut s = Session::new();
+        add_layer(&mut s, Some(0), NewLayer::Drawing);
+        add_layer(&mut s, Some(0), NewLayer::Adjustment);
+        let layers = s.document.layers();
+        let names: Vec<_> = layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Layer 1", "Adjustment 1", "Layer 2"]);
+        let active = layers.get(s.state.active_layer.unwrap()).unwrap();
+        assert_eq!(active.effects(), Some(&[][..]));
+        assert!(s.draw_block_reason().unwrap().contains("adjustment layer"));
+        s.undo();
+        assert_eq!(s.document.layers().len(), 2);
     }
 
     /// Runs the timeline grid headless for one pass with `events`.

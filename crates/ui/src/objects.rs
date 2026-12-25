@@ -218,12 +218,15 @@ impl Session {
     /// Turns the selected layers' frames (see [`Self::object_range`]) into
     /// a new object in the library, placed on a new layer above them; one
     /// undo step. The new layer becomes the active one. Selected audio
-    /// layers are skipped (objects hold no sound), and the status message
+    /// and adjustment layers are skipped (objects only hold drawings), and the status message
     /// says so. Returns false, with a status message, if that is not
     /// possible.
     pub fn convert_layers_to_object(&mut self) -> bool {
         let layers = self.selected_layers();
-        let skipped = ConvertToSymbol::skipped_audio_layers(&self.document, &layers).len();
+        let skipped = ConvertToSymbol::skipped_layers(&self.document, &layers);
+        let only_audio = skipped
+            .iter()
+            .all(|&id| self.document.layers().get(id).is_some_and(|l| l.is_audio()));
         let range = self.object_range();
         let command = ConvertToSymbol::new(layers, range);
         let (layer, symbol) = (command.layer_id(), command.symbol_id());
@@ -232,10 +235,12 @@ impl Session {
         }
         self.clear_frame_selection();
         self.select_layer(layer);
-        let note = match skipped {
+        let note = match skipped.len() {
             0 => "",
-            1 => "; the audio layer stays outside it",
-            _ => "; the audio layers stay outside it",
+            1 if only_audio => "; the audio layer stays outside it",
+            1 => "; the adjustment layer stays outside it",
+            _ if only_audio => "; the audio layers stay outside it",
+            _ => "; audio and adjustment layers stay outside it",
         };
         self.report_new_object(symbol, note);
         true

@@ -40,6 +40,7 @@ use animation_core::{
     AssetId, DrawingId, FillId, FrameIndex, GroupId, ImageId, LayerId, StrokeId, SymbolId,
 };
 use document::Document;
+use document::scene::Param;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -99,7 +100,11 @@ use std::path::{Path, PathBuf};
 ///   a mask over the layer directly below (absent means an ordinary layer;
 ///   ADR-027). v14 files need no migration. Older builds must reject these
 ///   files: they would draw the mask's artwork instead of hiding with it.
-pub const FORMAT_VERSION: u32 = 15;
+/// - 16: layers may have a `kind` of `{"Adjustment": [effects]}` and a list
+///   of `styles` (absent means none; ADR-028). v15 files need no migration.
+///   Older builds must reject these files: they would fail on the unknown
+///   layer kind, or drop the styles.
+pub const FORMAT_VERSION: u32 = 16;
 
 /// File extension for project files (without the dot).
 pub const FILE_EXTENSION: &str = "rusting";
@@ -260,23 +265,35 @@ pub enum ValidationError {
         /// The asset.
         asset: AssetId,
     },
-    /// An audio layer has keyframes; its track must be empty.
-    #[error("audio layer \"{name}\" ({layer}) has keyframes")]
-    AudioLayerHasKeys {
+    /// An audio or adjustment layer has keyframes; its track must be empty.
+    #[error("audio or adjustment layer \"{name}\" ({layer}) has keyframes")]
+    LayerHasKeys {
         /// The layer.
         layer: LayerId,
         /// Its name.
         name: String,
     },
-    /// An object (symbol) holds an audio layer. Objects only hold drawing
-    /// layers; sound stays on the document's own audio layers.
-    #[error("object \"{symbol_name}\" ({symbol}) holds audio layer \"{name}\" ({layer})")]
-    AudioLayerInObject {
+    /// A layer has the same layer style twice.
+    #[error("layer \"{name}\" ({layer}) has {style} more than once")]
+    RepeatedStyle {
+        /// The layer.
+        layer: LayerId,
+        /// Its name.
+        name: String,
+        /// The style.
+        style: &'static str,
+    },
+    /// An object (symbol) holds an audio or adjustment layer. Objects only
+    /// hold drawing layers.
+    #[error(
+        "object \"{symbol_name}\" ({symbol}) holds audio or adjustment layer \"{name}\" ({layer})"
+    )]
+    LayerInObject {
         /// The object.
         symbol: SymbolId,
         /// Its name.
         symbol_name: String,
-        /// The audio layer.
+        /// The layer.
         layer: LayerId,
         /// Its name.
         name: String,
@@ -689,6 +706,36 @@ fn unit(v: f32) -> bool {
     (0.0..=1.0).contains(&v)
 }
 
+/// Checks the settings of an effect or layer style called `label` (ADR-028).
+fn check_settings(layer: &str, label: &str, params: Vec<Param<'_>>) -> Result<(), ValidationError> {
+    for p in params {
+        check_range(
+            || format!("layer \"{layer}\" {label} {}", p.label.to_lowercase()),
+            *p.value,
+            p.is_valid(),
+            "in the setting's range",
+        )?;
+    }
+    Ok(())
+}
+
+/// Checks the colour of an effect or layer style called `label`.
+fn check_setting_color(
+    layer: &str,
+    label: &str,
+    color: animation_core::Rgba,
+) -> Result<(), ValidationError> {
+    for v in color.to_array() {
+        check_range(
+            || format!("layer \"{layer}\" {label} colour"),
+            v,
+            unit(v),
+            "0..=1",
+        )?;
+    }
+    Ok(())
+}
+
 /// Checks that every reference in `doc` resolves and every value is usable.
 /// Keyframes past `frame_count` are allowed: shortening the animation keeps
 /// them so it can be lengthened again.
@@ -787,6 +834,42 @@ pub fn validate(doc: &Document) -> Result<(), ValidationError> {
         check_keys(doc, layer_info, track)?;
     }
 
+    for layer in doc.layers().iter().filter(|l| !l.kind.is_drawing()) {
+        if doc.track(layer.id).is_some_and(|t| !t.is_empty()) {
+            return Err(ValidationError::LayerHasKeys {
+                layer: layer.id,
+                name: layer.name.clone(),
+            });
+        }
+        for effect in layer.effects().into_iter().flatten() {
+            let mut kind = effect.kind;
+            let label = kind.label();
+            check_settings(&layer.name, label, kind.params())?;
+            if let Some(color) = kind.color_mut() {
+                check_setting_color(&layer.name, label, *color)?;
+            }
+        }
+    }
+
+    for layer in doc.layers().iter() {
+        for (i, style) in layer.styles.iter().enumerate() {
+            let mut kind = style.kind;
+            let label = kind.label();
+            check_settings(&layer.name, label, kind.params())?;
+            check_setting_color(&layer.name, label, *kind.color_mut())?;
+            if layer.styles[..i]
+                .iter()
+                .any(|s| s.kind.is_same_style(&style.kind))
+            {
+                return Err(ValidationError::RepeatedStyle {
+                    layer: layer.id,
+                    name: layer.name.clone(),
+                    style: label,
+                });
+            }
+        }
+    }
+
     for (layer, clip) in doc.audio_layers() {
         let name = || layer.name.clone();
         match doc.asset(clip.asset) {
@@ -805,12 +888,6 @@ pub fn validate(doc: &Document) -> Result<(), ValidationError> {
                 });
             }
             Some(_) => {}
-        }
-        if doc.track(layer.id).is_some_and(|t| !t.is_empty()) {
-            return Err(ValidationError::AudioLayerHasKeys {
-                layer: layer.id,
-                name: name(),
-            });
         }
         check_range(
             || format!("audio layer \"{}\" volume", layer.name),
@@ -1097,8 +1174,8 @@ fn validate_symbols(
             if !seen_layers.insert(layer.id) {
                 return Err(ValidationError::DuplicateLayer(layer.id));
             }
-            if layer.is_audio() {
-                return Err(ValidationError::AudioLayerInObject {
+            if !layer.kind.is_drawing() {
+                return Err(ValidationError::LayerInObject {
                     symbol: symbol.id,
                     symbol_name: symbol.name.clone(),
                     layer: layer.id,
@@ -1597,6 +1674,67 @@ mod tests {
     }
 
     #[test]
+    fn version_15_files_load_unchanged() {
+        let mut doc = sample();
+        let top = doc.add_layer("Mask");
+        doc.layer_mut(top).unwrap().mask = Some(document::scene::MaskMode::Normal);
+        let v15 = edit_json(&doc, |j| j["format_version"] = 15.into());
+        assert_eq!(from_str(&v15).unwrap(), doc);
+    }
+
+    #[test]
+    fn adjustment_layers_roundtrip_and_bad_ones_are_rejected() {
+        use document::scene::{Effect, EffectKind, Layer};
+        let mut doc = sample();
+        let mut layer = Layer::adjustment("Look");
+        let id = layer.id;
+        *layer.effects_mut().unwrap() = EffectKind::ALL.map(Effect::new).to_vec();
+        let index = doc.layers().len();
+        doc.insert_layer(index, layer);
+        let text = to_string(&doc).unwrap();
+        assert_eq!(from_str(&text).unwrap(), doc);
+        assert!(from_str_with_report(&text).unwrap().1.is_clean());
+
+        let bad = edit_json(&doc, |j| {
+            j["document"]["layers"]["layers"][index]["kind"]["Adjustment"][0]["kind"]["GaussianBlur"]
+                ["radius"] = 9999.0.into();
+        });
+        assert!(matches!(invalid(&bad), ValidationError::OutOfRange { .. }));
+
+        doc.track_mut(id)
+            .unwrap()
+            .set_key(FrameIndex(0), document::timeline::Keyframe::Empty);
+        assert!(matches!(
+            validate(&doc),
+            Err(ValidationError::LayerHasKeys { layer, .. }) if layer == id
+        ));
+    }
+
+    #[test]
+    fn layer_styles_roundtrip_and_bad_ones_are_rejected() {
+        use document::scene::{LayerStyle, StyleKind};
+        let mut doc = sample();
+        let id = doc.layers().iter().next().unwrap().id;
+        assert!(!to_string(&doc).unwrap().contains("styles"));
+        doc.layer_mut(id).unwrap().styles = StyleKind::ALL.map(LayerStyle::new).to_vec();
+        let text = to_string(&doc).unwrap();
+        assert_eq!(from_str(&text).unwrap(), doc);
+        assert!(from_str_with_report(&text).unwrap().1.is_clean());
+
+        let bad = edit_json(&doc, |j| {
+            j["document"]["layers"]["layers"][0]["styles"][0]["kind"]["DropShadow"]["size"] =
+                (-1.0).into();
+        });
+        assert!(matches!(invalid(&bad), ValidationError::OutOfRange { .. }));
+        let styles = &mut doc.layer_mut(id).unwrap().styles;
+        styles.push(styles[0]);
+        assert!(matches!(
+            validate(&doc),
+            Err(ValidationError::RepeatedStyle { layer, .. }) if layer == id
+        ));
+    }
+
+    #[test]
     fn broken_brushes_are_rejected() {
         let (doc, brush) = brush_sample();
         let missing = edit_json(&doc, |j| {
@@ -1689,7 +1827,7 @@ mod tests {
         });
         assert!(matches!(
             invalid(&keys),
-            ValidationError::AudioLayerHasKeys { layer: l, .. } if l == layer
+            ValidationError::LayerHasKeys { layer: l, .. } if l == layer
         ));
 
         let loud = edit_json(&doc, |j| {
@@ -2249,11 +2387,11 @@ mod tests {
         );
         assert!(matches!(
             validate(&doc),
-            Err(ValidationError::AudioLayerInObject { symbol, .. }) if symbol == inner
+            Err(ValidationError::LayerInObject { symbol, .. }) if symbol == inner
         ));
         assert!(matches!(
             invalid(&to_string(&doc).unwrap()),
-            ValidationError::AudioLayerInObject { .. }
+            ValidationError::LayerInObject { .. }
         ));
     }
 

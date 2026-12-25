@@ -5,7 +5,7 @@
 
 use animation_core::{FrameIndex, Rgba, Vec2};
 use document::drawing::{DrawingContent, Fill, FillShape, Gradient, VectorDrawing};
-use document::scene::{BlendMode, MaskMode};
+use document::scene::{BlendMode, Effect, EffectKind, Layer, LayerStyle, MaskMode, StyleKind};
 use document::timeline::Keyframe;
 use document::{CanvasAnchor, CanvasSize, Document};
 use renderer::{DrawListBuilder, OffscreenFrame, OffscreenRenderer, headless_device};
@@ -87,7 +87,7 @@ fn renders_document_at_scale_and_reads_back_pixels() {
     let mut builder = DrawListBuilder::new(&device, offscreen.stroke_cache_mut());
     builder.render_list(&doc.evaluate(FrameIndex(0)));
     let draws = builder.finish();
-    assert_eq!(draws.len(), 2, "hidden layer is excluded");
+    assert_eq!(draws.draws.len(), 2, "hidden layer is excluded");
 
     // Transparent background at 50%: 50x25 pixels, straight alpha.
     let pixels = offscreen
@@ -490,4 +490,433 @@ fn renders_an_imported_image_under_the_layers_strokes() {
         "fill on top: {:?}",
         pixel(&pixels, 1, 1)
     );
+}
+
+/// Adds a layer holding `fill`.
+fn add_fill(doc: &mut Document, fill: Fill) -> document::animation_core::LayerId {
+    let layer = doc.add_layer("L");
+    let mut drawing = VectorDrawing::new();
+    drawing.push_fill(fill);
+    let id = doc.add_drawing(DrawingContent::Vector(drawing));
+    doc.track_mut(layer)
+        .unwrap()
+        .set_key(FrameIndex(0), Keyframe::Drawing(id));
+    layer
+}
+
+/// Adds an adjustment layer on top.
+fn add_adjustment(doc: &mut Document, opacity: f32, kinds: &[EffectKind]) {
+    let mut layer = Layer::adjustment("A");
+    layer.opacity = opacity;
+    *layer.effects_mut().unwrap() = kinds.iter().copied().map(Effect::new).collect();
+    let top = doc.layers().len();
+    doc.insert_layer(top, layer);
+}
+
+fn blank(width: u32, height: u32) -> Document {
+    Document::new("T", CanvasSize { width, height })
+}
+
+fn render(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    doc: &Document,
+    scale: f32,
+    background: Option<Rgba>,
+) -> renderer::Pixels {
+    let mut offscreen = OffscreenRenderer::new(device);
+    let mut builder = DrawListBuilder::new(device, offscreen.stroke_cache_mut());
+    builder.render_list(&doc.evaluate(FrameIndex(0)));
+    let strokes = builder.finish();
+    let frame = OffscreenFrame {
+        canvas_size: (doc.canvas.width, doc.canvas.height),
+        scale,
+        background,
+        strokes: &strokes,
+    };
+    offscreen.render(device, queue, &frame).unwrap()
+}
+
+#[test]
+fn colour_effects_change_what_is_below_and_nothing_above() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let red = Rgba::rgb(1.0, 0.0, 0.0);
+    let grey = Rgba::rgb(0.2158605, 0.2158605, 0.2158605); // sRGB 128
+    let hue = |hue, saturation, lightness| EffectKind::HueSaturation {
+        hue,
+        saturation,
+        lightness,
+    };
+    let light = |brightness, contrast| EffectKind::BrightnessContrast {
+        brightness,
+        contrast,
+    };
+    let tint = |amount| EffectKind::Tint {
+        color: Rgba::rgb(0.0, 0.0, 1.0),
+        amount,
+    };
+    for (color, opacity, kinds, expected) in [
+        (red, 1.0, vec![hue(120.0, 0.0, 0.0)], [0, 255, 0, 255]),
+        (red, 1.0, vec![hue(0.0, -1.0, 0.0)], [54, 54, 54, 255]),
+        (red, 1.0, vec![hue(0.0, 0.0, 1.0)], [255, 255, 255, 255]),
+        (red, 1.0, vec![hue(0.0, 0.0, -1.0)], [0, 0, 0, 255]),
+        (grey, 1.0, vec![light(0.2, 0.0)], [179, 179, 179, 255]),
+        (grey, 1.0, vec![light(0.2, 1.0)], [255, 255, 255, 255]),
+        (red, 1.0, vec![light(0.0, -1.0)], [128, 128, 128, 255]),
+        (red, 1.0, vec![tint(1.0)], [0, 0, 255, 255]),
+        (red, 0.5, vec![tint(1.0)], [188, 0, 188, 255]),
+        // Effects run first to last.
+        (
+            red,
+            1.0,
+            vec![tint(1.0), hue(120.0, 0.0, 0.0)],
+            [255, 0, 0, 255],
+        ),
+        // Starting values change nothing.
+        (
+            red,
+            1.0,
+            vec![light(0.0, 0.0), hue(0.0, 0.0, 0.0), tint(0.0)],
+            [255, 0, 0, 255],
+        ),
+    ] {
+        let mut doc = blank(30, 10);
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::ZERO, Vec2::new(20.0, 10.0), color),
+        );
+        add_adjustment(&mut doc, opacity, &kinds);
+        // A layer above, over the second third.
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::new(10.0, 0.0), Vec2::new(20.0, 10.0), red),
+        );
+        let pixels = render((&device, &queue), &doc, 1.0, None);
+        let at = |x| pixel(&pixels, x, 5);
+        assert!(close(at(5), expected), "{kinds:?}: {:?}", at(5));
+        assert!(close(at(15), [255, 0, 0, 255]), "above: {:?}", at(15));
+        assert_eq!(at(25), [0, 0, 0, 0], "empty stays empty");
+    }
+}
+
+#[test]
+fn an_adjustment_changes_the_background_colour() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut doc = blank(10, 10);
+    let kind = EffectKind::HueSaturation {
+        hue: 120.0,
+        saturation: 0.0,
+        lightness: 0.0,
+    };
+    add_adjustment(&mut doc, 1.0, &[kind]);
+    let red = Some(Rgba::rgb(1.0, 0.0, 0.0));
+    let pixels = render((&device, &queue), &doc, 1.0, red);
+    assert!(close(pixel(&pixels, 5, 5), [0, 255, 0, 255]));
+}
+
+/// How much of a Gaussian blur of standard deviation `sigma` around `x`
+/// lies left of 0.
+fn left_of_zero(x: f32, sigma: f32) -> f32 {
+    let weight = |t: f32| (-0.5 * t * t).exp();
+    let steps: Vec<f32> = (-4000..4000).map(|i| i as f32 / 1000.0).collect();
+    let all: f32 = steps.iter().map(|&t| weight(t)).sum();
+    let left: f32 = steps
+        .iter()
+        .filter(|&&t| x + t * sigma < 0.0)
+        .map(|&t| weight(t))
+        .sum();
+    left / all
+}
+
+#[test]
+fn gaussian_blur_follows_its_curve_at_every_scale() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    for (radius, scale) in [
+        (4.0, 1.0),
+        (4.0, 2.0),
+        (30.0, 1.0),
+        (30.0, 2.0),
+        (90.0, 1.0),
+    ] {
+        // White left half on black.
+        let mut doc = blank(400, 60);
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::ZERO, Vec2::new(200.0, 60.0), Rgba::WHITE),
+        );
+        add_adjustment(&mut doc, 1.0, &[EffectKind::GaussianBlur { radius }]);
+        let pixels = render((&device, &queue), &doc, scale, Some(Rgba::BLACK));
+        for x in (100..300).step_by(7) {
+            let at = pixel(&pixels, (x as f32 * scale) as u32, (30.0 * scale) as u32);
+            let center = ((x as f32 * scale).floor() + 0.5) / scale - 200.0;
+            // Compare linear light: sRGB bytes exaggerate dark differences.
+            let linear = (f32::from(at[0]) / 255.0).powf(2.2);
+            let expected = left_of_zero(center, radius / 2.0);
+            assert!(
+                (linear - expected).abs() < 0.015,
+                "radius {radius} at {scale}x, x {x}: {linear} != {expected}"
+            );
+        }
+        // No dark or transparent rim where the picture meets the edge.
+        for (x, y) in [(0, 0), (0, pixels.height - 1)] {
+            let corner = pixel(&pixels, x, y);
+            let expected = left_of_zero(-200.0, radius / 2.0);
+            assert!(expected > 0.99);
+            assert!(close(corner, [255; 4]), "radius {radius}: {corner:?}");
+        }
+    }
+}
+
+#[test]
+fn blur_spreads_transparency_without_darkening() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut doc = blank(80, 40);
+    let red = Rgba::rgb(1.0, 0.0, 0.0);
+    add_fill(&mut doc, rect_fill(Vec2::ZERO, Vec2::new(40.0, 40.0), red));
+    let blur = EffectKind::GaussianBlur { radius: 10.0 };
+    add_adjustment(&mut doc, 1.0, &[blur, blur]);
+    let pixels = render((&device, &queue), &doc, 1.0, None);
+    let edge = pixel(&pixels, 40, 20);
+    assert!((115..=135).contains(&edge[3]), "{edge:?}");
+    assert!(edge[0] > 250 && edge[1] < 5, "still pure red: {edge:?}");
+}
+
+#[test]
+fn bloom_makes_only_bright_areas_glow() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let bloom = |threshold, intensity| EffectKind::Bloom {
+        threshold,
+        radius: 12.0,
+        intensity,
+    };
+    // Pixels beside a square of `color` on black.
+    let beside = |color, kind| {
+        let mut doc = blank(80, 40);
+        add_fill(
+            &mut doc,
+            rect_fill(Vec2::ZERO, Vec2::new(40.0, 40.0), color),
+        );
+        add_adjustment(&mut doc, 1.0, &[kind]);
+        let pixels = render((&device, &queue), &doc, 1.0, Some(Rgba::BLACK));
+        (pixel(&pixels, 10, 20), pixel(&pixels, 43, 20))
+    };
+    let dark = Rgba::rgb(0.05, 0.05, 0.05);
+    let (inside, outside) = beside(Rgba::WHITE, bloom(0.6, 1.0));
+    assert!(close(inside, [255; 4]) && outside[0] > 60, "{outside:?}");
+    let (inside, outside) = beside(dark, bloom(0.6, 1.0));
+    assert!(close(inside, [63, 63, 63, 255]), "{inside:?}");
+    assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+    let (_, outside) = beside(Rgba::WHITE, bloom(0.6, 0.0));
+    assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+    let (_, outside) = beside(Rgba::WHITE, bloom(1.0, 1.0));
+    assert!(close(outside, [0, 0, 0, 255]), "{outside:?}");
+}
+
+const RED: Rgba = Rgba::rgb(1.0, 0.0, 0.0);
+const BLUE: Rgba = Rgba::rgb(0.0, 0.0, 1.0);
+
+/// An 80x40 document with a red square at 20..40 x 10..30 with `styles`.
+fn styled_square(styles: &[StyleKind]) -> (Document, document::animation_core::LayerId) {
+    let mut doc = blank(80, 40);
+    let square = rect_fill(Vec2::new(20.0, 10.0), Vec2::new(40.0, 30.0), RED);
+    let layer = add_fill(&mut doc, square);
+    doc.layer_mut(layer).unwrap().styles = styles.iter().copied().map(LayerStyle::new).collect();
+    (doc, layer)
+}
+
+fn shadow(angle: f32, distance: f32, size: f32) -> StyleKind {
+    StyleKind::DropShadow {
+        color: BLUE,
+        opacity: 1.0,
+        angle,
+        distance,
+        size,
+        spread: 0.0,
+    }
+}
+
+#[test]
+fn a_drop_shadow_falls_away_from_the_light_and_behind_the_layer() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (red, blue, none) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
+    for (angle, shaded, clear) in [
+        (180.0, (45, 20), (15, 20)),
+        (0.0, (15, 20), (45, 20)),
+        (90.0, (30, 35), (30, 5)),
+        (-90.0, (30, 5), (30, 35)),
+    ] {
+        let (doc, _) = styled_square(&[shadow(angle, 8.0, 0.0)]);
+        let pixels = render(gpu, &doc, 1.0, None);
+        let at = |(x, y)| pixel(&pixels, x, y);
+        assert!(close(at((30, 20)), red), "{angle}: {:?}", at((30, 20)));
+        assert!(close(at(shaded), blue), "{angle}: {:?}", at(shaded));
+        assert_eq!(at(clear), none, "{angle}");
+    }
+
+    // The layer's opacity fades the shadow with it, and 0 hides both.
+    let (mut doc, layer) = styled_square(&[shadow(180.0, 8.0, 0.0)]);
+    doc.layer_mut(layer).unwrap().opacity = 0.5;
+    let pixels = render(gpu, &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 30, 20), [255, 0, 0, 128]));
+    assert!(close(pixel(&pixels, 45, 20), [0, 0, 255, 128]));
+
+    // A mask cuts the shape first, so the shadow follows the mask.
+    let (mut doc, _) = styled_square(&[shadow(180.0, 8.0, 0.0)]);
+    let half = rect_fill(Vec2::ZERO, Vec2::new(30.0, 40.0), Rgba::WHITE);
+    let mask = add_fill(&mut doc, half);
+    doc.layer_mut(mask).unwrap().mask = Some(MaskMode::Normal);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(close(at(25), red) && close(at(34), blue), "{:?}", at(34));
+    assert_eq!(at(45), none);
+
+    // A soft shadow looks the same at every export scale.
+    let (doc, _) = styled_square(&[shadow(120.0, 6.0, 10.0)]);
+    let (small, large) = (render(gpu, &doc, 1.0, None), render(gpu, &doc, 3.0, None));
+    for (x, y) in [(44, 20), (46, 34), (30, 36), (18, 20)] {
+        let (a, b) = (pixel(&small, x, y), pixel(&large, x * 3 + 1, y * 3 + 1));
+        assert!(a[3].abs_diff(b[3]) <= 4, "{x},{y}: {a:?} != {b:?}");
+    }
+}
+
+#[test]
+fn glows_inner_shadow_and_overlay_stay_on_their_side_of_the_edge() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (red, none) = ([255, 0, 0, 255], [0; 4]);
+    let outer = |spread| StyleKind::OuterGlow {
+        color: BLUE,
+        opacity: 1.0,
+        size: 6.0,
+        spread,
+    };
+    let (doc, _) = styled_square(&[outer(0.0)]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(close(at(21), red), "inside is untouched: {:?}", at(21));
+    assert!(
+        at(41)[3] > at(43)[3] && at(43)[3] > 10,
+        "fades: {:?}",
+        at(43)
+    );
+    assert!(close(at(41), [0, 0, 255, at(41)[3]]));
+    assert_eq!(at(60), none);
+    let (doc, _) = styled_square(&[outer(1.0)]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(at(44)[3] > 250, "solid up to its size: {:?}", at(44));
+    assert!(at(48)[3] < 5, "{:?}", at(48));
+
+    let inner = StyleKind::InnerGlow {
+        color: BLUE,
+        opacity: 1.0,
+        size: 6.0,
+        spread: 0.0,
+    };
+    let (mut doc, layer) = styled_square(&[inner]);
+    // At half opacity the glow still only follows the edge.
+    doc.layer_mut(layer).unwrap().opacity = 0.5;
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(at(20)[2] > 150 && at(20)[3] == at(30)[3], "{:?}", at(20));
+    assert!(close(at(30), [255, 0, 0, 128]), "{:?}", at(30));
+    assert_eq!(at(42), none, "nothing outside");
+
+    // Artwork running off the canvas has no edge there.
+    let mut doc = blank(80, 40);
+    let square = rect_fill(Vec2::new(-20.0, -20.0), Vec2::new(40.0, 60.0), RED);
+    let layer = add_fill(&mut doc, square);
+    doc.layer_mut(layer).unwrap().styles = vec![LayerStyle::new(inner)];
+    let pixels = render(gpu, &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 0, 0), red));
+
+    let cut = StyleKind::InnerShadow {
+        color: BLUE,
+        opacity: 1.0,
+        angle: 180.0,
+        distance: 5.0,
+        size: 0.0,
+        spread: 0.0,
+    };
+    let (doc, _) = styled_square(&[cut]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    let at = |x| pixel(&pixels, x, 20);
+    assert!(close(at(22), [0, 0, 255, 255]), "{:?}", at(22));
+    assert!(close(at(30), red) && at(42) == none);
+
+    let overlay = StyleKind::ColorOverlay {
+        color: BLUE,
+        opacity: 0.5,
+    };
+    let (doc, _) = styled_square(&[overlay]);
+    let pixels = render(gpu, &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 30, 20), [188, 0, 188, 255]));
+    assert_eq!(pixel(&pixels, 60, 20), none);
+}
+
+#[test]
+fn a_stroke_outline_is_even_all_the_way_round() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let (red, blue, none) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
+    let outline = |size| StyleKind::Stroke {
+        color: BLUE,
+        opacity: 1.0,
+        size,
+    };
+    for scale in [1.0, 3.0] {
+        let (doc, _) = styled_square(&[outline(6.0)]);
+        let pixels = render(gpu, &doc, scale, None);
+        let at = |x: f32, y: f32| pixel(&pixels, (x * scale) as u32, (y * scale) as u32);
+        assert!(close(at(20.5, 20.5), red), "{:?}", at(20.5, 20.5));
+        assert!(close(at(39.5, 10.5), red), "{:?}", at(39.5, 10.5));
+        for (x, y) in [(40.5, 20.5), (45.5, 20.5), (14.5, 20.5), (30.5, 35.5)] {
+            assert!(close(at(x, y), blue), "{scale}: {x},{y} {:?}", at(x, y));
+        }
+        for (x, y) in [(46.5, 20.5), (13.5, 20.5), (30.5, 36.5)] {
+            assert_eq!(at(x, y), none, "{scale}: {x},{y}");
+        }
+        // Corners are round: as wide on the diagonal as on the sides.
+        assert!(close(at(43.5, 33.5), blue), "{:?}", at(43.5, 33.5));
+        assert_eq!(at(45.5, 35.5), none, "{scale}");
+    }
+
+    // Artwork running off the canvas has no edge there, and only what is on
+    // the canvas is outlined.
+    let mut doc = blank(80, 40);
+    let layer = add_fill(
+        &mut doc,
+        rect_fill(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 60.0), RED),
+    );
+    doc.layer_mut(layer).unwrap().styles = vec![LayerStyle::new(outline(5.0))];
+    let pixels = render(gpu, &doc, 1.0, None);
+    for y in [0, 20, 39] {
+        assert!(close(pixel(&pixels, 0, y), red), "{y}");
+        assert!(close(pixel(&pixels, 24, y), blue), "{y}");
+        assert_eq!(pixel(&pixels, 26, y), none, "{y}");
+    }
 }

@@ -1,7 +1,8 @@
 //! The tool settings panel on the right of the canvas: settings for the
 //! active tool (size, opacity, colour, draw order, eraser mode, gap closing),
 //! the settings and motion tween of the object under the playhead, the
-//! "drawing is blocked" warning, or the clip of the active audio layer.
+//! "drawing is blocked" warning, or the clip of the active audio layer or
+//! the effects of the active adjustment layer.
 
 use super::toolbar::TOOLS;
 use crate::paint_order::PaintOrder;
@@ -191,6 +192,13 @@ pub fn panel(ui: &mut egui::Ui, session: &mut Session) {
             .is_some_and(|l| l.is_audio())
     }) {
         audio_clip(ui, session, layer);
+        return;
+    }
+    if let Some(layer) = session.state.active_layer.filter(|&l| {
+        let layer = session.document.layers().get(l);
+        layer.is_some_and(|l| l.effects().is_some())
+    }) {
+        super::adjustment::panel(ui, session, layer);
         return;
     }
     ui.horizontal(|ui| active_tool_label(ui, session));
@@ -599,7 +607,7 @@ fn swatches(ui: &mut egui::Ui, color: &mut Rgba) {
 }
 
 /// A colour picker button for an RGB colour, keeping its alpha.
-fn color_button(ui: &mut egui::Ui, color: &mut Rgba) {
+pub(super) fn color_button(ui: &mut egui::Ui, color: &mut Rgba) {
     let Rgba { r, g, b, a } = *color;
     let mut rgb = [r, g, b];
     if ui.color_edit_button_rgb(&mut rgb).changed() {

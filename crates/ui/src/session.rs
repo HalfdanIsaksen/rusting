@@ -269,6 +269,8 @@ pub struct Session {
     pub(crate) brush_capture: Option<crate::brush_editor::BrushCapture>,
     /// The Brush Editor window, while open (ADR-024).
     pub brush_editor: Option<crate::brush_editor::BrushEditor>,
+    /// The layer whose Layer Styles window is open (ADR-028).
+    pub(crate) layer_styles: Option<LayerId>,
     /// Layers selected in the timeline besides the active one.
     layer_selection: BTreeSet<LayerId>,
     /// Frames selected in the timeline, if any.
@@ -320,6 +322,7 @@ impl Session {
             frame_clipboard: None,
             brush_capture: None,
             brush_editor: None,
+            layer_styles: None,
             layer_selection: BTreeSet::new(),
             frame_selection: None,
             status: None,

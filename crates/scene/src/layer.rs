@@ -1,5 +1,6 @@
 //! Layers and the layer stack.
 
+use crate::effects::{Effect, LayerStyle};
 use animation_core::{AssetId, FrameIndex, GroupId, LayerId, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -121,13 +122,16 @@ impl AudioClip {
 }
 
 /// What a layer holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum LayerKind {
     /// Drawings, shown by the keyframes on the layer's track.
     #[default]
     Drawing,
     /// One sound. Its track stays empty and nothing is drawn (ADR-020).
     Audio(AudioClip),
+    /// Effects changing everything below the layer, first to last. Its
+    /// track stays empty (ADR-028).
+    Adjustment(Vec<Effect>),
 }
 
 impl LayerKind {
@@ -164,6 +168,9 @@ pub struct Layer {
     /// Makes this a mask over the layer directly below (ADR-027).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<MaskMode>,
+    /// Shadows, glows and so on added to a drawing layer (ADR-028).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<LayerStyle>,
 }
 
 impl Layer {
@@ -180,6 +187,7 @@ impl Layer {
             group: None,
             kind: LayerKind::Drawing,
             mask: None,
+            styles: Vec::new(),
         }
     }
 
@@ -191,11 +199,42 @@ impl Layer {
         }
     }
 
+    /// Creates a visible, unlocked adjustment layer with no effects yet and
+    /// a fresh ID.
+    pub fn adjustment(name: impl Into<String>) -> Self {
+        Self {
+            kind: LayerKind::Adjustment(Vec::new()),
+            ..Self::new(name)
+        }
+    }
+
+    /// The effects, if this is an adjustment layer.
+    pub fn effects(&self) -> Option<&[Effect]> {
+        match &self.kind {
+            LayerKind::Adjustment(effects) => Some(effects),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the effects, if this is an adjustment layer.
+    pub fn effects_mut(&mut self) -> Option<&mut Vec<Effect>> {
+        match &mut self.kind {
+            LayerKind::Adjustment(effects) => Some(effects),
+            _ => None,
+        }
+    }
+
+    /// The styles, if any is switched on. A mask layer shows no artwork, so
+    /// it has none.
+    pub fn shown_styles(&self) -> Option<&[LayerStyle]> {
+        (self.mask.is_none() && self.styles.iter().any(|s| s.enabled)).then_some(&self.styles)
+    }
+
     /// The sound, if this is an audio layer.
     pub fn audio_clip(&self) -> Option<&AudioClip> {
         match &self.kind {
             LayerKind::Audio(clip) => Some(clip),
-            LayerKind::Drawing => None,
+            _ => None,
         }
     }
 
@@ -203,7 +242,7 @@ impl Layer {
     pub fn audio_clip_mut(&mut self) -> Option<&mut AudioClip> {
         match &mut self.kind {
             LayerKind::Audio(clip) => Some(clip),
-            LayerKind::Drawing => None,
+            _ => None,
         }
     }
 
