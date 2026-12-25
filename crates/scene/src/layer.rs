@@ -251,6 +251,12 @@ impl Layer {
         matches!(self.kind, LayerKind::Audio(_))
     }
 
+    /// Whether a mask layer can hide this layer: it shows something and is
+    /// not a mask itself (ADR-027).
+    pub fn can_be_masked(&self) -> bool {
+        self.mask.is_none() && !self.is_audio()
+    }
+
     /// Whether drawing tools may modify this layer.
     pub fn is_editable(&self) -> bool {
         !self.locked
@@ -512,19 +518,14 @@ impl LayerStack {
         own * self.group_of(layer).map_or(1.0, |g| g.opacity)
     }
 
-    /// The layer a mask layer hides: the drawing layer directly below it,
-    /// unless that is a mask itself. `None` for non-mask layers.
-    pub fn mask_target(&self, mask: LayerId) -> Option<&Layer> {
-        let index = self.index_of(mask)?;
-        self.layers[index].mask?;
-        let below = self.layers.get(index.checked_sub(1)?)?;
-        (below.kind.is_drawing() && below.mask.is_none()).then_some(below)
-    }
-
-    /// The shown mask layer over `layer`, if any (ADR-027).
-    pub fn mask_over(&self, layer: LayerId) -> Option<&Layer> {
-        let above = self.layers.get(self.index_of(layer)? + 1)?;
-        (self.is_visible(above.id) && self.mask_target(above.id).is_some()).then_some(above)
+    /// The shown mask layer that hides `layer`, if any (ADR-027).
+    pub fn mask_of(&self, layer: LayerId) -> Option<&Layer> {
+        let index = self.index_of(layer)?;
+        if !self.layers[index].can_be_masked() {
+            return None;
+        }
+        let above = self.layers.get(index + 1)?;
+        (above.mask.is_some() && self.is_visible(above.id)).then_some(above)
     }
 
     /// Moves a whole group so its bottom layer lands at `new_bottom`

@@ -12,7 +12,7 @@ use animation_core::glam::Affine2;
 use animation_core::{FrameIndex, LayerId, SymbolId, Vec2};
 use drawing::VectorDrawing;
 use drawing::select::rect_union;
-use scene::{BlendMode, Effect, LayerKind, LayerStyle, MaskMode};
+use scene::{BlendMode, Effect, Layer, LayerKind, LayerStyle, MaskMode};
 use timeline::{InstanceKey, Keyframe, Track};
 
 /// How deep symbols may nest inside each other. Deeper instances (only
@@ -59,7 +59,8 @@ pub struct Styled<'a> {
 }
 
 /// A render layer's part in a layer mask (ADR-027). In a [`RenderList`]
-/// the `Mask` layers come right after the `Masked` layers they hide.
+/// the `Mask` layers come right after the `Masked` layers they hide, or
+/// right above the `Masked` adjustment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskRole {
     /// Drawn as usual.
@@ -86,6 +87,8 @@ pub struct RenderAdjustment<'a> {
     pub opacity: f32,
     /// The effects, first to last. At least one is switched on.
     pub effects: &'a [Effect],
+    /// Whether a mask limits where the effects show: `Masked` or `None`.
+    pub mask: MaskRole,
 }
 
 /// What to draw for one frame, bottom-to-top. Hidden layers (or layers in a
@@ -146,59 +149,71 @@ impl Document {
         let mut layers = Vec::new();
         let mut adjustments = Vec::new();
         for layer in stack.iter().filter(|layer| stack.is_visible(layer.id)) {
-            match &layer.kind {
-                LayerKind::Drawing => {}
+            // Masks go right after what they hide.
+            if layer.mask.is_some() {
+                continue;
+            }
+            let over = stack.mask_of(layer.id);
+            let mask = over.map_or(MaskRole::None, |m| MaskRole::Masked {
+                inverted: m.mask == Some(MaskMode::Inverted),
+            });
+            let shown = match &layer.kind {
+                LayerKind::Drawing => {
+                    let below = layers.len();
+                    self.push_layer(layer, frame, mask, &mut layers);
+                    layers.len() > below
+                }
                 // Audio layers make no picture (ADR-020).
                 LayerKind::Audio(_) => continue,
                 LayerKind::Adjustment(effects) => {
                     let opacity = stack.effective_opacity(layer.id);
-                    if opacity > 0.0 && effects.iter().any(|e| e.enabled) {
+                    let shown = opacity > 0.0 && effects.iter().any(|e| e.enabled);
+                    if shown {
                         adjustments.push(RenderAdjustment {
                             at: layers.len(),
                             opacity,
                             effects,
+                            mask,
                         });
                     }
-                    continue;
+                    shown
                 }
+            };
+            if let Some(over) = over.filter(|_| shown) {
+                self.push_layer(over, frame, MaskRole::Mask, &mut layers);
             }
-            let Some(track) = self.track(layer.id) else {
-                continue;
-            };
-            let mask = if layer.mask.is_some() {
-                // A mask needs a target that drew something this frame;
-                // the target is directly below, so it drew last.
-                let target = stack.mask_target(layer.id).map(|t| t.id);
-                if target.is_none() || layers.last().map(|l: &RenderLayer| l.layer_id) != target {
-                    continue;
-                }
-                MaskRole::Mask
-            } else {
-                stack
-                    .mask_over(layer.id)
-                    .map_or(MaskRole::None, |m| MaskRole::Masked {
-                        inverted: m.mask == Some(MaskMode::Inverted),
-                    })
-            };
-            let opacity = stack.effective_opacity(layer.id);
-            let styled = layer
-                .shown_styles()
-                .map(|styles| Styled { styles, opacity });
-            let context = Context {
-                layer_id: layer.id,
-                blend: layer.blend,
-                opacity: if styled.is_some() { 1.0 } else { opacity },
-                transform: layer.transform.to_affine(),
-                depth: 0,
-                mask,
-                styled,
-            };
-            self.push_exposed(track, frame, context, &mut layers);
         }
         RenderList {
             layers,
             adjustments,
         }
+    }
+
+    /// Pushes what document layer `layer` shows at `frame`.
+    fn push_layer<'a>(
+        &'a self,
+        layer: &'a Layer,
+        frame: FrameIndex,
+        mask: MaskRole,
+        out: &mut Vec<RenderLayer<'a>>,
+    ) {
+        let Some(track) = self.track(layer.id) else {
+            return;
+        };
+        let opacity = self.layers().effective_opacity(layer.id);
+        let styled = layer
+            .shown_styles()
+            .map(|styles| Styled { styles, opacity });
+        let context = Context {
+            layer_id: layer.id,
+            blend: layer.blend,
+            opacity: if styled.is_some() { 1.0 } else { opacity },
+            transform: layer.transform.to_affine(),
+            depth: 0,
+            mask,
+            styled,
+        };
+        self.push_exposed(track, frame, context, out);
     }
 
     /// What one object shows at its own `frame`, at the identity placement
@@ -345,7 +360,7 @@ mod tests {
     use animation_core::DrawingId;
     use animation_core::Interpolation;
     use drawing::{BrushStyle, DrawingContent, Stroke, StrokePoint};
-    use scene::{Layer, LayerGroup, MaskMode};
+    use scene::LayerGroup;
     use timeline::{InstanceMode, InstanceTransform};
 
     #[test]
@@ -416,7 +431,19 @@ mod tests {
         assert_eq!(list.layers.len(), 2);
         let found: Vec<_> = list.adjustments.iter().map(|a| (a.at, a.opacity)).collect();
         assert_eq!(found, [(1, 0.5)]);
+        // The layer above it as a mask comes right after it.
+        let top = d.layers().iter().last().unwrap().id;
+        d.layer_mut(top).unwrap().mask = Some(MaskMode::Inverted);
+        let list = d.evaluate(FrameIndex(0));
+        let masked = MaskRole::Masked { inverted: true };
+        assert_eq!(
+            (list.adjustments[0].at, list.adjustments[0].mask),
+            (1, masked)
+        );
+        let roles: Vec<_> = list.layers.iter().map(|l| l.mask).collect();
+        assert_eq!(roles, [MaskRole::None, MaskRole::Mask]);
         d.layer_mut(id).unwrap().effects_mut().unwrap()[0].enabled = false;
+        assert_eq!(d.evaluate(FrameIndex(0)).layers.len(), 1, "nothing to mask");
         assert!(
             d.evaluate(FrameIndex(0)).adjustments.is_empty(),
             "switched off"

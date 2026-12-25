@@ -89,6 +89,9 @@ pub struct Adjustment {
     pub opacity: f32,
     /// The effects, first to last.
     pub effects: Vec<Effect>,
+    /// `Masked` if the `Mask` draws right after `at` limit where the effects
+    /// show (ADR-027).
+    pub mask: MaskRole,
 }
 
 /// Collects [`StrokeDraw`]s bottom to top, tessellating and caching each
@@ -315,6 +318,7 @@ impl<'a> DrawListBuilder<'a> {
                 at: self.list.draws.len(),
                 opacity: a.opacity,
                 effects: a.effects.to_vec(),
+                mask: a.mask,
             });
         }
     }

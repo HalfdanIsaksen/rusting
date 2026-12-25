@@ -17,7 +17,7 @@ use super::timeline::{NUMBERS_HEIGHT, ROW_HEIGHT, RULER_HEIGHT, Row, RowKind};
 use crate::icons::{self, IconFn};
 use crate::session::Session;
 use document::animation_core::{GroupId, LayerId};
-use document::scene::{BlendMode, LayerStack, MaskMode};
+use document::scene::{BlendMode, Layer, LayerStack, MaskMode};
 use editor::Command;
 use editor::commands::{
     AddLayer, Batch, DuplicateLayer, GroupLayers, MoveGroup, MoveLayer, RemoveLayer, RenameLayer,
@@ -474,9 +474,7 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
                         if ui
                             .add_enabled(enabled, egui::Button::selectable(row.mask == mask, label))
                             .on_hover_text(tip)
-                            .on_disabled_hover_text(
-                                "Needs a drawing layer below that isn't a mask itself",
-                            )
+                            .on_disabled_hover_text("Needs a drawing or adjustment layer below")
                             .clicked()
                         {
                             if row.mask != mask {
@@ -696,7 +694,7 @@ fn header_controls(
         .is_some_and(|l| l.group.is_some());
     let can_mask = index
         .and_then(|i| layers.iter().nth(i))
-        .is_some_and(|l| l.kind.is_drawing() && l.mask.is_none());
+        .is_some_and(Layer::can_be_masked);
     let buttons: [(IconFn, &str, bool, Action); 6] = [
         (
             icons::group_layers,
@@ -773,7 +771,7 @@ fn header_controls(
             if ui
                 .add_enabled(enabled, egui::Button::new(label))
                 .on_hover_text(tip)
-                .on_disabled_hover_text("Select a drawing layer that isn't a mask itself first")
+                .on_disabled_hover_text("Select a drawing or adjustment layer first")
                 .clicked()
             {
                 *action = Some(Action::Add(kind));
@@ -1241,7 +1239,7 @@ mod tests {
         let mask = s.state.active_layer.unwrap();
         let layers = s.document.layers();
         assert_eq!(layers.get(mask).unwrap().name, "Mask 1");
-        assert_eq!(layers.mask_target(mask).map(|l| l.id), Some(art));
+        assert_eq!(layers.mask_of(art).map(|l| l.id), Some(mask));
         s.undo();
         assert_eq!(s.document.layers().len(), 1);
     }

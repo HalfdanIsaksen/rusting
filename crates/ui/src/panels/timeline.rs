@@ -11,7 +11,7 @@ use crate::session::{Session, TimelineView};
 use document::Document;
 use document::animation_core::{Fps, FrameIndex, GroupId, Interpolation, LayerId};
 use document::drawing::DrawingContent;
-use document::scene::{BlendMode, MaskMode};
+use document::scene::{BlendMode, Layer, MaskMode};
 use document::timeline::Keyframe;
 use editor::commands::{
     AddKeyframe, ClearFrame, KeyframeKind, MoveKeyframe, MoveLayerFrames, RemoveKeyframe,
@@ -355,7 +355,7 @@ pub(super) struct Row {
     /// Layers only: the layer's mask mode, if it is a mask (ADR-027).
     pub(super) mask: Option<MaskMode>,
     /// Layers only: whether it can be a mask, being a drawing layer over
-    /// a drawing layer that is not a mask.
+    /// a layer that can be masked.
     pub(super) can_mask: bool,
 }
 
@@ -418,7 +418,7 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
                 && stack
                     .index_of(l.id)
                     .and_then(|i| stack.iter().nth(i.checked_sub(1)?))
-                    .is_some_and(|below| below.kind.is_drawing() && below.mask.is_none()),
+                    .is_some_and(Layer::can_be_masked),
         });
     }
     rows
