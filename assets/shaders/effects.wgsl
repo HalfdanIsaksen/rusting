@@ -14,6 +14,8 @@ struct Params {
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var source: texture_2d<f32>;
 @group(0) @binding(3) var original: texture_2d<f32>;
+// Only read by fs_mix.
+@group(0) @binding(4) var mask: texture_2d<f32>;
 
 struct Varying {
     @builtin(position) position: vec4<f32>,
@@ -74,13 +76,20 @@ fn fs_color(in: Varying) -> @location(0) vec4<f32> {
     return vec4<f32>(c * s.a, s.a);
 }
 
+// How much a mask covering a pixel by `coverage` lets show. `kind` as MASK in
+// composite.wgsl.
+fn shown(kind: f32, coverage: f32) -> f32 {
+    return array(1.0, coverage, 1.0 - coverage)[u32(kind)];
+}
+
 // Mixes the finished effects over the picture they started from by the
-// layer's opacity (`a.x`).
+// layer's opacity (`a.x`), where its mask (of kind `a.y`) lets them show.
 @fragment
 fn fs_mix(in: Varying) -> @location(0) vec4<f32> {
     let before = textureSampleLevel(original, samp, in.uv, 0.0);
     let after = textureSampleLevel(source, samp, in.uv, 0.0);
-    return mix(before, after, params.a.x);
+    let coverage = textureSampleLevel(mask, samp, in.uv, 0.0).a;
+    return mix(before, after, params.a.x * shown(params.a.y, coverage));
 }
 
 // Reads `source` inside the canvas; outside it, its nearest edge pixel.
@@ -132,12 +141,11 @@ fn fs_bloom(in: Varying) -> @location(0) vec4<f32> {
 }
 
 // A styled layer's shape: `source` where its mask (`original`) lets it
-// show. `a.x` as MASK in composite.wgsl.
+// show. `a.x` is the mask's kind.
 @fragment
 fn fs_shape(in: Varying) -> @location(0) vec4<f32> {
     let coverage = textureSampleLevel(original, samp, in.uv, 0.0).a;
-    let shown = array(1.0, coverage, 1.0 - coverage)[u32(params.a.x)];
-    return textureSampleLevel(source, samp, in.uv, 0.0) * shown;
+    return textureSampleLevel(source, samp, in.uv, 0.0) * shown(params.a.x, coverage);
 }
 
 // Adds one layer style in colour `b` to the layer so far (`original`), from

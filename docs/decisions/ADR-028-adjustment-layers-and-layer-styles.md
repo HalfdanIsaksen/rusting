@@ -17,7 +17,7 @@ Animators want to blur or recolour everything below a point in the stack, and to
 
 ## Consequences
 - Documents without effects or styles run no extra passes. At 1080p on an M1 Pro a drop shadow adds about 2 ms a frame, a 4 px outline about 4 ms, and a wide blur or a bloom about 2 ms (debug build, including reading the frame back).
-- An adjustment changes everything below it: the background colour, layers outside its group, and onion skins. Limiting it to one layer or masking it could come later.
+- An adjustment changes everything below it: the background colour, layers outside its group, and onion skins. A mask layer next to it limits where it shows (ADR-027). Limiting it to one layer could come later.
 - Styles on layers inside an object don't show, like masks and blend modes there. The styles of the layer holding the object do. Converting one layer to an object moves its styles to that layer; converting several drops their look.
 - Artwork outside the canvas, or outside the window when zoomed in, casts no shadow or glow into view.
 - Shadows and glows follow the layer's own shape, not its outline. Paint fainter than 10% gets no outline, and see-through paint shows the outline's colour behind it.

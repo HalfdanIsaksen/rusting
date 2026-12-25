@@ -5,7 +5,9 @@
 
 use animation_core::{FrameIndex, Rgba, Vec2};
 use document::drawing::{DrawingContent, Fill, FillShape, Gradient, VectorDrawing};
-use document::scene::{BlendMode, Effect, EffectKind, Layer, LayerStyle, MaskMode, StyleKind};
+use document::scene::{
+    BlendMode, Effect, EffectKind, Layer, LayerStyle, MaskMode, MaskSide, StyleKind,
+};
 use document::timeline::Keyframe;
 use document::{CanvasAnchor, CanvasSize, Document};
 use renderer::{DrawListBuilder, OffscreenFrame, OffscreenRenderer, headless_device};
@@ -599,6 +601,101 @@ fn colour_effects_change_what_is_below_and_nothing_above() {
         assert!(close(at(15), [255, 0, 0, 255]), "above: {:?}", at(15));
         assert_eq!(at(25), [0, 0, 0, 0], "empty stays empty");
     }
+}
+
+#[test]
+fn a_mask_can_hide_the_layer_above_or_both() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (red, blue, none) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
+    let whole = |color| rect_fill(Vec2::ZERO, Vec2::new(20.0, 10.0), color);
+    let left = rect_fill(Vec2::ZERO, Vec2::new(10.0, 10.0), Rgba::WHITE);
+    let tint = EffectKind::Tint {
+        color: BLUE,
+        amount: 1.0,
+    };
+    // Red below the mask; a blue layer or an adjustment making blue above.
+    for adjustment in [false, true] {
+        for (side, expected) in [
+            // A tint only recolours what still shows below it.
+            (
+                MaskSide::Below,
+                [blue, if adjustment { none } else { blue }],
+            ),
+            (MaskSide::Above, [blue, red]),
+            (MaskSide::Both, [blue, none]),
+        ] {
+            let mut doc = blank(20, 10);
+            add_fill(&mut doc, whole(RED));
+            let mask = add_fill(&mut doc, left.clone());
+            let layer = doc.layer_mut(mask).unwrap();
+            (layer.mask, layer.mask_side) = (Some(MaskMode::Normal), side);
+            if adjustment {
+                add_adjustment(&mut doc, 1.0, &[tint]);
+            } else {
+                add_fill(&mut doc, whole(BLUE));
+            }
+            let pixels = render((&device, &queue), &doc, 1.0, None);
+            let found = [5, 15].map(|x| pixel(&pixels, x, 5));
+            assert!(
+                close(found[0], expected[0]) && close(found[1], expected[1]),
+                "{side:?}, adjustment {adjustment}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_mask_limits_where_an_adjustment_shows() {
+    let Ok((device, queue)) = pollster::block_on(headless_device()) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    let tint = EffectKind::Tint {
+        color: BLUE,
+        amount: 1.0,
+    };
+    let whole = rect_fill(Vec2::ZERO, Vec2::new(20.0, 10.0), RED);
+    let left = rect_fill(Vec2::ZERO, Vec2::new(10.0, 10.0), Rgba::WHITE);
+    for (mode, opacity, expected) in [
+        (MaskMode::Normal, 1.0, [blue, red]),
+        (MaskMode::Inverted, 1.0, [red, blue]),
+        (MaskMode::Normal, 0.5, [[188, 0, 188, 255], red]),
+    ] {
+        let mut doc = blank(20, 10);
+        add_fill(&mut doc, whole.clone());
+        add_adjustment(&mut doc, 1.0, &[tint]);
+        let mask = add_fill(&mut doc, left.clone());
+        let layer = doc.layer_mut(mask).unwrap();
+        (layer.mask, layer.opacity) = (Some(mode), opacity);
+        let pixels = render((&device, &queue), &doc, 1.0, None);
+        let found = [5, 15].map(|x| pixel(&pixels, x, 5));
+        assert!(
+            close(found[0], expected[0]) && close(found[1], expected[1]),
+            "{mode:?} at {opacity}: {found:?}"
+        );
+    }
+
+    // An empty mask hides the whole effect, also right below another
+    // adjustment with a mask of its own.
+    let mut doc = blank(20, 10);
+    add_fill(&mut doc, whole);
+    add_adjustment(&mut doc, 1.0, &[tint]);
+    let empty = doc.add_layer("empty");
+    doc.layer_mut(empty).unwrap().mask = Some(MaskMode::Normal);
+    let green = EffectKind::Tint {
+        color: Rgba::rgb(0.0, 1.0, 0.0),
+        amount: 1.0,
+    };
+    add_adjustment(&mut doc, 1.0, &[green]);
+    let mask = add_fill(&mut doc, left);
+    doc.layer_mut(mask).unwrap().mask = Some(MaskMode::Normal);
+    let pixels = render((&device, &queue), &doc, 1.0, None);
+    assert!(close(pixel(&pixels, 5, 5), [0, 255, 0, 255]));
+    assert!(close(pixel(&pixels, 15, 5), red));
 }
 
 #[test]

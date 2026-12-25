@@ -11,7 +11,7 @@ use crate::session::{Session, TimelineView};
 use document::Document;
 use document::animation_core::{Fps, FrameIndex, GroupId, Interpolation, LayerId};
 use document::drawing::DrawingContent;
-use document::scene::{BlendMode, MaskMode};
+use document::scene::{BlendMode, MaskMode, MaskSide};
 use document::timeline::Keyframe;
 use editor::commands::{
     AddKeyframe, ClearFrame, KeyframeKind, MoveKeyframe, MoveLayerFrames, RemoveKeyframe,
@@ -354,9 +354,11 @@ pub(super) struct Row {
     pub(super) styled: bool,
     /// Layers only: the layer's mask mode, if it is a mask (ADR-027).
     pub(super) mask: Option<MaskMode>,
-    /// Layers only: whether it can be a mask, being a drawing layer over
-    /// a drawing layer that is not a mask.
-    pub(super) can_mask: bool,
+    /// Layers only: which layers a mask hides.
+    pub(super) mask_side: MaskSide,
+    /// Layers only: the sides it could hide as a mask. Empty for layers that
+    /// can't be masks.
+    pub(super) mask_sides: Vec<MaskSide>,
 }
 
 impl Row {
@@ -393,7 +395,8 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
                 adjustment: false,
                 styled: false,
                 mask: None,
-                can_mask: false,
+                mask_side: MaskSide::Below,
+                mask_sides: Vec::new(),
             });
         }
         current = l.group;
@@ -414,11 +417,12 @@ pub(super) fn rows(doc: &Document, collapsed: &BTreeSet<GroupId>) -> Vec<Row> {
             adjustment: l.effects().is_some(),
             styled: l.shown_styles().is_some(),
             mask: l.mask,
-            can_mask: l.kind.is_drawing()
-                && stack
-                    .index_of(l.id)
-                    .and_then(|i| stack.iter().nth(i.checked_sub(1)?))
-                    .is_some_and(|below| below.kind.is_drawing() && below.mask.is_none()),
+            mask_side: l.mask_side,
+            mask_sides: if l.kind.is_drawing() {
+                stack.mask_sides(l.id)
+            } else {
+                Vec::new()
+            },
         });
     }
     rows

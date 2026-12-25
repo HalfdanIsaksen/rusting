@@ -120,6 +120,7 @@ impl Effects {
                 },
                 texture(2),
                 texture(3),
+                texture(4),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -195,8 +196,9 @@ impl Effects {
         }
     }
 
-    /// Draws `source` with `effects` applied, mixed in by `opacity`, into
-    /// `target`.
+    /// Draws `source` with `effects` applied, mixed in by `opacity` where the
+    /// mask lets it, into `target`. The mask's kind is as in
+    /// `composite.wgsl`.
     #[allow(clippy::too_many_arguments)]
     pub fn adjust(
         &self,
@@ -205,6 +207,7 @@ impl Effects {
         area: Area,
         effects: &[Effect],
         opacity: f32,
+        (mask, mask_view): (usize, &wgpu::TextureView),
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
@@ -260,10 +263,10 @@ impl Effects {
             current = into;
             next = 1 - next;
         }
-        let params = params(area, &[opacity]);
+        let params = params(area, &[opacity, mask as f32]);
         // Outside the canvas the picture stays empty.
         let within = Some(area.scissor);
-        let textures = [current, source];
+        let textures = [current, source, mask_view];
         self.pass_within(device, encoder, &self.mix, params, textures, target, within);
     }
 
@@ -303,7 +306,7 @@ impl Effects {
         }
         // The edges the blur continued past the canvas are cut off again.
         let (values, within) = (params(area, &[look.opacity]), Some(area.scissor));
-        let textures = [current, shape];
+        let textures = [current, shape, shape];
         let into = &self.work[next];
         self.pass_within(device, encoder, &self.fade, values, textures, into, within);
         into
@@ -382,7 +385,8 @@ impl Effects {
         textures: [&wgpu::TextureView; 2],
         target: &wgpu::TextureView,
     ) {
-        self.pass_within(device, encoder, pipeline, params, textures, target, None);
+        let [a, b] = textures;
+        self.pass_within(device, encoder, pipeline, params, [a, b, b], target, None);
     }
 
     /// [`Self::pass`] drawing only inside `scissor`; the rest of `target`
@@ -394,7 +398,7 @@ impl Effects {
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
         params: [f32; PARAMS],
-        textures: [&wgpu::TextureView; 2],
+        textures: [&wgpu::TextureView; 3],
         target: &wgpu::TextureView,
         scissor: Option<(u32, u32, u32, u32)>,
     ) {
@@ -429,6 +433,7 @@ impl Effects {
                 },
                 view(2, textures[0]),
                 view(3, textures[1]),
+                view(4, textures[2]),
             ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

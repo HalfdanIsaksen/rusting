@@ -642,7 +642,7 @@ impl CanvasRenderer {
             Some(_) => steps(frame.strokes),
             None => Vec::new(),
         };
-        let adjusted = steps.iter().any(|s| matches!(s, Step::Adjust(_)));
+        let adjusted = steps.iter().any(|s| matches!(s, Step::Adjust(..)));
         let size = (width, height);
         if adjusted || !frame.strokes.looks.is_empty() {
             self.effects
@@ -682,25 +682,8 @@ impl CanvasRenderer {
         }
 
         for step in steps {
-            let group = match step {
-                Step::Group(group) => group,
-                Step::Adjust(adjustment) => {
-                    if let (Some(effects), Some(area)) = (&self.effects, area) {
-                        effects.adjust(
-                            device,
-                            encoder,
-                            area,
-                            &adjustment.effects,
-                            adjustment.opacity,
-                            &canvases[current],
-                            &canvases[1 - current],
-                        );
-                    }
-                    current = 1 - current;
-                    continue;
-                }
-            };
-            if let Some((_, mask)) = &group.mask {
+            let (Step::Group(Group { mask, .. }) | Step::Adjust(_, mask)) = &step;
+            if let Some((_, mask)) = mask {
                 let mut pass = self.begin_msaa_pass(
                     encoder,
                     self.target.mask_view(),
@@ -711,6 +694,30 @@ impl CanvasRenderer {
                 }
                 self.draw_range(&mut pass, draws, mask.clone());
             }
+            let mut mask = match mask {
+                None => 0,
+                Some((false, _)) => 1,
+                Some((true, _)) => 2,
+            };
+            let group = match step {
+                Step::Group(group) => group,
+                Step::Adjust(adjustment, _) => {
+                    if let (Some(effects), Some(area)) = (&self.effects, area) {
+                        effects.adjust(
+                            device,
+                            encoder,
+                            area,
+                            &adjustment.effects,
+                            adjustment.opacity,
+                            (mask, self.target.mask_view()),
+                            &canvases[current],
+                            &canvases[1 - current],
+                        );
+                    }
+                    current = 1 - current;
+                    continue;
+                }
+            };
             let mut pass =
                 self.begin_msaa_pass(encoder, self.target.layer_view(), wgpu::Color::TRANSPARENT);
             if let Some((sx, sy, sw, sh)) = scissor {
@@ -719,12 +726,7 @@ impl CanvasRenderer {
             self.draw_range(&mut pass, draws, group.range.clone());
             drop(pass);
 
-            let mask = match group.mask {
-                None => 0,
-                Some((false, _)) => 1,
-                Some((true, _)) => 2,
-            };
-            let (mut layer, mut mask) = (self.target.layer_view(), mask);
+            let mut layer = self.target.layer_view();
             if let (Some(look), Some(effects), Some(area)) = (
                 frame.strokes.look(draws[group.range.start].layer),
                 &self.effects,
@@ -1109,22 +1111,25 @@ fn upload_texture(
     Some(texture.create_view(&wgpu::TextureViewDescriptor::default()))
 }
 
+/// Whether a mask is inverted, and its draws (possibly none: an empty mask).
+type Mask = (bool, Range<usize>);
+
 /// Draws composited onto the canvas in one go.
 #[derive(Clone, Debug, PartialEq)]
 struct Group {
     /// The draws shown.
     range: Range<usize>,
     blend: BlendMode,
-    /// For masked draws: whether the mask is inverted, and the mask's draws
-    /// (possibly none: an empty mask).
-    mask: Option<(bool, Range<usize>)>,
+    /// The mask of masked draws.
+    mask: Option<Mask>,
 }
 
 /// One change to the canvas below it.
 #[derive(Clone, Debug, PartialEq)]
 enum Step<'a> {
     Group(Group),
-    Adjust(&'a Adjustment),
+    /// An adjustment and its mask.
+    Adjust(&'a Adjustment, Option<Mask>),
 }
 
 /// The groups of `list`'s draws with its adjustments between them.
@@ -1146,9 +1151,22 @@ fn steps(list: &DrawList) -> Vec<Step<'_>> {
         );
         start = end;
     };
-    for adjustment in &list.adjustments {
-        add_groups(&mut steps, adjustment.at);
-        steps.push(Step::Adjust(adjustment));
+    for (i, adjustment) in list.adjustments.iter().enumerate() {
+        let at = adjustment.at;
+        add_groups(&mut steps, at);
+        let mask = if let MaskRole::Masked { inverted } = adjustment.mask {
+            // The draws up to the next adjustment; `add_groups` drops them.
+            let next = list
+                .adjustments
+                .get(i + 1)
+                .map_or(list.draws.len(), |a| a.at);
+            let above = list.draws[at..next].iter();
+            let count = above.take_while(|d| d.mask == MaskRole::Mask).count();
+            Some((inverted, at..at + count))
+        } else {
+            None
+        };
+        steps.push(Step::Adjust(adjustment, mask));
     }
     add_groups(&mut steps, list.draws.len());
     steps

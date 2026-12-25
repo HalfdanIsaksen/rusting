@@ -289,6 +289,7 @@ fn adjustments_leave_the_workspace_and_checkerboard_alone() {
             saturation: 0.0,
             lightness: 1.0,
         })],
+        mask: document::MaskRole::None,
     };
     // Nothing is drawn, so an adjustment changes nothing you can see.
     let plain = render(None, Vec::new());
@@ -305,6 +306,7 @@ fn adjustments_leave_the_workspace_and_checkerboard_alone() {
         at: 0,
         opacity: 1.0,
         effects: vec![Effect::new(EffectKind::GaussianBlur { radius: 20.0 })],
+        mask: document::MaskRole::None,
     };
     let (sharp, blurred) = (render(red, Vec::new()), render(red, vec![blur]));
     let same = sharp.iter().zip(&blurred).all(|(a, b)| close(*a, *b));

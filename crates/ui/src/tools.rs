@@ -242,7 +242,7 @@ impl TransformMode {
                 // Per-axis factor; `None` on an axis the handle doesn't drag
                 // or on a zero-size selection.
                 let axis =
-                    |s: f32, r: f32, m: f32| (s != 0.0 && r.abs() > f32::EPSILON).then(|| m / r);
+                    |s: f32, r: f32, m: f32| (s != 0.0 && r.abs() > f32::EPSILON).then_some(m / r);
                 let (sx, sy) = (
                     axis(side.x, reach.x, moved.x),
                     axis(side.y, reach.y, moved.y),

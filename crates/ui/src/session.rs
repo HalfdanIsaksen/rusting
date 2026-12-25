@@ -1286,6 +1286,7 @@ mod tests {
         s.execute(Box::new(editor::commands::SetLayerMask::new(
             mask,
             Some(document::scene::MaskMode::Normal),
+            document::scene::MaskSide::Below,
         )))
         .unwrap();
         s.select_layer(mask);
