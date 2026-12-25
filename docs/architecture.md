@@ -50,8 +50,9 @@ Document
 │     Layer.styles: Vec<LayerStyle>: shadows, glows, overlay, outline (ADR-028)
 │     + groups: Vec<LayerGroup>; Layer.group: Option<GroupId>, members adjacent
 │     (one level, no nesting; group visibility/lock/opacity apply to members; ADR-013)
-│     Layer.mask: Option<MaskMode { Normal | Inverted }> hides the drawing layer
-│     directly below (ADR-027); RenderLayer.mask: MaskRole tags Masked and Mask
+│     Layer.mask: Option<MaskMode { Normal | Inverted }> hides the drawing or
+│     adjustment layer next to it, on mask_side: Below | Above | Both (ADR-027);
+│     RenderLayer.mask and RenderAdjustment.mask: MaskRole tags Masked and Mask
 ├─ tracks: BTreeMap<LayerId, Track>    (timeline crate)
 │     Track = BTreeMap<FrameIndex, Keyframe>
 │     Keyframe = Drawing(DrawingId) | Empty | Instance(InstanceKey)
