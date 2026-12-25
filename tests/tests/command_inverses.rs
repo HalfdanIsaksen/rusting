@@ -3,7 +3,7 @@
 
 use document::animation_core::{Fps, FrameIndex, LayerId, StrokeId, Vec2};
 use document::drawing::{BrushStyle, DrawingContent, Stroke, StrokePoint, VectorDrawing};
-use document::scene::{BlendMode, MaskMode};
+use document::scene::{BlendMode, MaskMode, MaskSide};
 use document::timeline::Keyframe;
 use document::{CanvasSize, Document};
 use editor::commands::{
@@ -122,7 +122,11 @@ fn every_command_is_exactly_invertible() {
         Box::new(SetLayerBlend::new(t, BlendMode::Multiply))
     });
     check("SetLayerMask", doc, || {
-        Box::new(SetLayerMask::new(t, Some(MaskMode::Inverted)))
+        Box::new(SetLayerMask::new(
+            t,
+            Some(MaskMode::Inverted),
+            MaskSide::Both,
+        ))
     });
 
     let s = stroke(5.0);

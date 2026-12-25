@@ -520,7 +520,7 @@ fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &She
     let erasing = session.tools.erasing();
     let erasing_fills = session.tools.erasing_fills();
     // The stroke or shape being drawn: its layer, fill and stroke.
-    let mut preview = session
+    let preview = session
         .tools
         .preview()
         .map(|(layer, stroke)| (layer, None, Some(stroke)))
@@ -542,25 +542,28 @@ fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &She
     // View → Show Mask (ADR-027): the active mask layer is drawn once more
     // on top, tinted and unmasked, so its shape shows while it masks.
     let shown_mask = session.shown_mask();
-    let mut mask_preview = preview.clone().filter(|(id, ..)| Some(*id) == shown_mask);
-    let overlay = list
-        .layers
-        .iter()
-        .filter(|l| l.mask == MaskRole::Mask && Some(l.layer_id) == shown_mask)
-        .map(|l| {
-            let plain = RenderLayer {
-                blend: BlendMode::Normal,
-                mask: MaskRole::None,
-                ..*l
-            };
-            (plain, true)
-        });
+    let mut overlay: Vec<(RenderLayer<'_>, bool)> = Vec::new();
+    for l in &list.layers {
+        let plain = RenderLayer {
+            blend: BlendMode::Normal,
+            mask: MaskRole::None,
+            ..*l
+        };
+        // A mask hiding two layers is in the list twice: show it once.
+        if l.mask == MaskRole::Mask
+            && Some(l.layer_id) == shown_mask
+            && !overlay.contains(&(plain, true))
+        {
+            overlay.push((plain, true));
+        }
+    }
     let layers: Vec<_> = list
         .layers
         .iter()
         .map(|l| (*l, false))
         .chain(overlay)
         .collect();
+    let mut previewed = false;
     for (i, (layer, is_overlay)) in layers.iter().enumerate() {
         draws.adjustments(&list, i);
         draws.set_tint(is_overlay.then_some(ui::session::MASK_TINT));
@@ -593,17 +596,13 @@ fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &She
         };
         // The stroke or shape being drawn on this layer is drawn where it
         // will land in the paint order (ADR-010).
-        let source = if *is_overlay {
-            &mut mask_preview
-        } else {
-            &mut preview
-        };
-        let with_preview =
-            source
-                .take_if(|(id, ..)| *id == layer.layer_id)
-                .map(|(_, fill, stroke)| {
-                    ui::paint_order::with_preview(layer.drawing, fill, stroke, preview_order)
-                });
+        let with_preview = preview
+            .clone()
+            .filter(|(id, ..)| *id == layer.layer_id)
+            .map(|(_, fill, stroke)| {
+                previewed = true;
+                ui::paint_order::with_preview(layer.drawing, fill, stroke, preview_order)
+            });
         let drawing = with_preview.as_ref().unwrap_or(layer.drawing);
         for painted in drawing.paint_order() {
             match painted {
@@ -664,7 +663,7 @@ fn collect_draws(device: &wgpu::Device, canvas: &mut CanvasRenderer, shell: &She
     }
     draws.set_tint(None);
     // The active layer shows nothing yet at this frame: draw the preview on top.
-    if let Some((layer_id, fill, stroke)) = preview {
+    if let Some((layer_id, fill, stroke)) = preview.filter(|_| !previewed) {
         draws.set_tint((Some(layer_id) == shown_mask).then_some(ui::session::MASK_TINT));
         let layer = doc.layers().get(layer_id);
         let transform = layer.map_or(Mat4::IDENTITY, |l| transform_matrix(&l.transform));

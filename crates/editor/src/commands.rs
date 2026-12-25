@@ -38,7 +38,7 @@ pub use symbols::{
 use crate::{Command, CommandError};
 use animation_core::{DrawingId, Fps, FrameIndex, GroupId, LayerId, StrokeId};
 use document::drawing::{DrawingContent, Stroke, VectorDrawing};
-use document::scene::{BlendMode, Layer, LayerKind, MaskMode};
+use document::scene::{BlendMode, Layer, LayerKind, MaskMode, MaskSide};
 use document::timeline::Keyframe;
 use document::{Document, FrameTag, RemovedLayer};
 
@@ -613,23 +613,25 @@ impl Command for SetLayerBlend {
     }
 }
 
-/// Makes a layer a mask over the layer below, or an ordinary layer again
+/// Makes a layer a mask over the layers on a side, or an ordinary layer again
 /// with `None` (ADR-027).
 #[derive(Debug)]
 pub struct SetLayerMask {
     id: LayerId,
     mask: Option<MaskMode>,
+    side: MaskSide,
 }
 
 impl SetLayerMask {
     /// Creates the command.
-    pub fn new(id: LayerId, mask: Option<MaskMode>) -> Self {
-        Self { id, mask }
+    pub fn new(id: LayerId, mask: Option<MaskMode>, side: MaskSide) -> Self {
+        Self { id, mask, side }
     }
 
     fn swap(&mut self, doc: &mut Document) -> Result<(), CommandError> {
         let layer = doc.layer_mut(self.id).ok_or(CommandError::LayerNotFound)?;
         std::mem::swap(&mut layer.mask, &mut self.mask);
+        std::mem::swap(&mut layer.mask_side, &mut self.side);
         Ok(())
     }
 }

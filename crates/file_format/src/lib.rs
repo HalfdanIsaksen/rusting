@@ -104,7 +104,10 @@ use std::path::{Path, PathBuf};
 ///   of `styles` (absent means none; ADR-028). v15 files need no migration.
 ///   Older builds must reject these files: they would fail on the unknown
 ///   layer kind, or drop the styles.
-pub const FORMAT_VERSION: u32 = 16;
+/// - 17: mask layers may have a `mask_side` of `"Above"` or `"Both"` (absent
+///   means `Below`; ADR-027). v16 files need no migration. Older builds must
+///   reject these files: they would mask the wrong layer.
+pub const FORMAT_VERSION: u32 = 17;
 
 /// File extension for project files (without the dot).
 pub const FILE_EXTENSION: &str = "rusting";
@@ -1670,6 +1673,14 @@ mod tests {
         doc.layer_mut(top).unwrap().mask = Some(document::scene::MaskMode::Inverted);
         let text = to_string(&doc).unwrap();
         assert!(text.contains("\"mask\": \"Inverted\""), "{text}");
+        assert!(!text.contains("mask_side"), "{text}");
+        assert_eq!(from_str(&text).unwrap(), doc);
+        let v16 = edit_json(&doc, |j| j["format_version"] = 16.into());
+        assert_eq!(from_str(&v16).unwrap(), doc);
+
+        doc.layer_mut(top).unwrap().mask_side = document::scene::MaskSide::Both;
+        let text = to_string(&doc).unwrap();
+        assert!(text.contains("\"mask_side\": \"Both\""), "{text}");
         assert_eq!(from_str(&text).unwrap(), doc);
     }
 

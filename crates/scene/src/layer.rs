@@ -89,13 +89,35 @@ impl BlendMode {
     }
 }
 
-/// How a mask layer hides the layer directly below it (ADR-027).
+/// How a mask layer hides the layers next to it (ADR-027).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MaskMode {
-    /// The layer below shows only where the mask has paint.
+    /// They show only where the mask has paint.
     Normal,
-    /// The layer below shows everywhere except where the mask has paint.
+    /// They show everywhere except where the mask has paint.
     Inverted,
+}
+
+/// Which of the layers directly next to a mask layer it hides (ADR-027).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MaskSide {
+    /// The layer below.
+    #[default]
+    Below,
+    /// The layer above.
+    Above,
+    /// The layer below and the layer above.
+    Both,
+}
+
+impl MaskSide {
+    /// Every side, in menu order.
+    pub const ALL: [Self; 3] = [Self::Below, Self::Above, Self::Both];
+
+    /// Whether this is the default, left out of files.
+    fn is_below(&self) -> bool {
+        *self == Self::Below
+    }
 }
 
 /// A sound placed on the timeline: library audio asset `asset` starts
@@ -165,9 +187,12 @@ pub struct Layer {
     /// What the layer holds; absent in files means [`LayerKind::Drawing`].
     #[serde(default, skip_serializing_if = "LayerKind::is_drawing")]
     pub kind: LayerKind,
-    /// Makes this a mask over the layer directly below (ADR-027).
+    /// Makes this a mask hiding the layers on `mask_side` (ADR-027).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<MaskMode>,
+    /// Which layers a mask hides; means nothing without `mask`.
+    #[serde(default, skip_serializing_if = "MaskSide::is_below")]
+    pub mask_side: MaskSide,
     /// Shadows, glows and so on added to a drawing layer (ADR-028).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub styles: Vec<LayerStyle>,
@@ -187,6 +212,7 @@ impl Layer {
             group: None,
             kind: LayerKind::Drawing,
             mask: None,
+            mask_side: MaskSide::Below,
             styles: Vec::new(),
         }
     }
@@ -518,14 +544,39 @@ impl LayerStack {
         own * self.group_of(layer).map_or(1.0, |g| g.opacity)
     }
 
-    /// The shown mask layer that hides `layer`, if any (ADR-027).
+    /// The shown mask layer that hides `layer`, if any (ADR-027). Between
+    /// two masks, the one above counts.
     pub fn mask_of(&self, layer: LayerId) -> Option<&Layer> {
         let index = self.index_of(layer)?;
         if !self.layers[index].can_be_masked() {
             return None;
         }
-        let above = self.layers.get(index + 1)?;
-        (above.mask.is_some() && self.is_visible(above.id)).then_some(above)
+        // shortcut: one mask per layer, combine both if users put a layer between two masks.
+        let mask_at = |index: Option<usize>, away: MaskSide| {
+            let mask = self.layers.get(index?)?;
+            (mask.mask.is_some() && mask.mask_side != away && self.is_visible(mask.id))
+                .then_some(mask)
+        };
+        mask_at(Some(index + 1), MaskSide::Above)
+            .or_else(|| mask_at(index.checked_sub(1), MaskSide::Below))
+    }
+
+    /// The sides on which `layer`, as a mask, would have something to hide.
+    pub fn mask_sides(&self, layer: LayerId) -> Vec<MaskSide> {
+        let Some(index) = self.index_of(layer) else {
+            return Vec::new();
+        };
+        let maskable = |i: usize| self.layers.get(i).is_some_and(Layer::can_be_masked);
+        let below = index.checked_sub(1).is_some_and(maskable);
+        let above = maskable(index + 1);
+        MaskSide::ALL
+            .into_iter()
+            .filter(|side| match side {
+                MaskSide::Below => below,
+                MaskSide::Above => above,
+                MaskSide::Both => below && above,
+            })
+            .collect()
     }
 
     /// Moves a whole group so its bottom layer lands at `new_bottom`
@@ -605,6 +656,38 @@ mod tests {
 
     fn names(s: &LayerStack) -> Vec<&str> {
         s.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_mask_hides_the_layers_on_its_side() {
+        let mut s = LayerStack::new();
+        let [below, mask, above] = ["below", "mask", "above"].map(|name| {
+            let layer = Layer::new(name);
+            let id = layer.id;
+            s.push(layer);
+            id
+        });
+        assert_eq!(s.mask_sides(mask), MaskSide::ALL);
+        assert_eq!(s.mask_sides(below), [MaskSide::Above]);
+        assert_eq!(s.mask_sides(above), [MaskSide::Below]);
+        s.get_mut(mask).unwrap().mask = Some(MaskMode::Normal);
+        for (side, hidden) in [
+            (MaskSide::Below, [true, false]),
+            (MaskSide::Above, [false, true]),
+            (MaskSide::Both, [true, true]),
+        ] {
+            s.get_mut(mask).unwrap().mask_side = side;
+            assert_eq!([below, above].map(|l| s.mask_of(l).is_some()), hidden);
+        }
+        assert!(s.mask_of(mask).is_none());
+        // Between two masks the one above counts, unless it is hidden.
+        let top = Layer::new("top");
+        let top_id = top.id;
+        s.push(top);
+        s.get_mut(top_id).unwrap().mask = Some(MaskMode::Normal);
+        assert_eq!(s.mask_of(above).map(|l| l.id), Some(top_id));
+        s.get_mut(top_id).unwrap().visible = false;
+        assert_eq!(s.mask_of(above).map(|l| l.id), Some(mask));
     }
 
     #[test]

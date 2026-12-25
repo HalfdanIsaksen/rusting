@@ -60,7 +60,7 @@ pub struct Styled<'a> {
 
 /// A render layer's part in a layer mask (ADR-027). In a [`RenderList`]
 /// the `Mask` layers come right after the `Masked` layers they hide, or
-/// right above the `Masked` adjustment.
+/// right above the `Masked` adjustment. A mask hiding two layers comes twice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskRole {
     /// Drawn as usual.
@@ -360,7 +360,7 @@ mod tests {
     use animation_core::DrawingId;
     use animation_core::Interpolation;
     use drawing::{BrushStyle, DrawingContent, Stroke, StrokePoint};
-    use scene::LayerGroup;
+    use scene::{LayerGroup, MaskSide};
     use timeline::{InstanceMode, InstanceTransform};
 
     #[test]
@@ -536,6 +536,40 @@ mod tests {
         d.move_layer(mask, 1);
         d.layer_mut(art).unwrap().mask = None;
         assert_eq!(roles(&d, 0), plain);
+    }
+
+    #[test]
+    fn a_mask_for_both_sides_follows_each_layer_it_hides() {
+        let mut d = Document::new(
+            "T",
+            CanvasSize {
+                width: 100,
+                height: 100,
+            },
+        );
+        let [below, mask, above] = ["below", "mask", "above"].map(|name| {
+            let layer = d.add_layer(name);
+            let drawing = d.add_drawing(DrawingContent::default());
+            d.track_mut(layer)
+                .unwrap()
+                .set_key(FrameIndex(0), Keyframe::Drawing(drawing));
+            layer
+        });
+        let masked = MaskRole::Masked { inverted: false };
+        let (b, m) = ((below, masked), (mask, MaskRole::Mask));
+        d.layer_mut(mask).unwrap().mask = Some(MaskMode::Normal);
+        for (side, expected) in [
+            (
+                MaskSide::Above,
+                vec![(below, MaskRole::None), (above, masked), m],
+            ),
+            (MaskSide::Both, vec![b, m, (above, masked), m]),
+        ] {
+            d.layer_mut(mask).unwrap().mask_side = side;
+            let list = d.evaluate(FrameIndex(0));
+            let roles: Vec<_> = list.layers.iter().map(|l| (l.layer_id, l.mask)).collect();
+            assert_eq!(roles, expected, "{side:?}");
+        }
     }
 
     #[test]

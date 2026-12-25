@@ -10,5 +10,5 @@ pub use effects::{
 };
 pub use layer::{
     Arrangement, AudioClip, BlendMode, GroupError, Layer, LayerGroup, LayerKind, LayerStack,
-    MaskMode, Transform2D,
+    MaskMode, MaskSide, Transform2D,
 };

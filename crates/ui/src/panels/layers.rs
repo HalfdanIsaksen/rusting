@@ -11,13 +11,13 @@
 //! group, or out of them to take it out.
 //!
 //! Right-click a layer to make it a mask (or an inverted mask) over the
-//! layer below (ADR-027); mask layers show a mask icon.
+//! layer below, above or both (ADR-027); mask layers show a mask icon.
 
 use super::timeline::{NUMBERS_HEIGHT, ROW_HEIGHT, RULER_HEIGHT, Row, RowKind};
 use crate::icons::{self, IconFn};
 use crate::session::Session;
 use document::animation_core::{GroupId, LayerId};
-use document::scene::{BlendMode, Layer, LayerStack, MaskMode};
+use document::scene::{BlendMode, Layer, LayerStack, MaskMode, MaskSide};
 use editor::Command;
 use editor::commands::{
     AddLayer, Batch, DuplicateLayer, GroupLayers, MoveGroup, MoveLayer, RemoveLayer, RenameLayer,
@@ -459,26 +459,57 @@ pub(super) fn column(ui: &mut egui::Ui, session: &mut Session, rows: &[Row], hei
                         (None, "No Mask", "An ordinary layer"),
                         (
                             Some(MaskMode::Normal),
-                            "Mask Layer Below",
-                            "The layer below shows only where this layer has paint; \
+                            "Mask",
+                            "The masked layer shows only where this layer has paint; \
                              this layer's own artwork is not shown",
                         ),
                         (
                             Some(MaskMode::Inverted),
                             "Inverted Mask",
-                            "The layer below shows everywhere except where this layer \
+                            "The masked layer shows everywhere except where this layer \
                              has paint",
                         ),
                     ] {
-                        let enabled = mask.is_none() || row.can_mask;
+                        let side = match mask {
+                            None => MaskSide::Below,
+                            Some(_) if row.mask.is_some() => row.mask_side,
+                            Some(_) => row.mask_sides.first().copied().unwrap_or_default(),
+                        };
+                        let enabled = mask.is_none() || !row.mask_sides.is_empty();
                         if ui
                             .add_enabled(enabled, egui::Button::selectable(row.mask == mask, label))
                             .on_hover_text(tip)
-                            .on_disabled_hover_text("Needs a drawing or adjustment layer below")
+                            .on_disabled_hover_text(
+                                "Needs a drawing or adjustment layer below or above",
+                            )
                             .clicked()
                         {
                             if row.mask != mask {
-                                commands.push(Box::new(SetLayerMask::new(id, mask)));
+                                commands.push(Box::new(SetLayerMask::new(id, mask, side)));
+                            }
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    for side in MaskSide::ALL {
+                        let label = match side {
+                            MaskSide::Below => "Mask Layer Below",
+                            MaskSide::Above => "Mask Layer Above",
+                            MaskSide::Both => "Mask Both",
+                        };
+                        let chosen = row.mask.is_some() && row.mask_side == side;
+                        if ui
+                            .add_enabled(
+                                row.mask.is_some() && row.mask_sides.contains(&side),
+                                egui::Button::selectable(chosen, label),
+                            )
+                            .on_disabled_hover_text(
+                                "Needs a mask layer with a drawing or adjustment layer there",
+                            )
+                            .clicked()
+                        {
+                            if !chosen {
+                                commands.push(Box::new(SetLayerMask::new(id, row.mask, side)));
                             }
                             ui.close();
                         }
@@ -983,7 +1014,11 @@ fn add_layer(session: &mut Session, above: Option<usize>, kind: NewLayer) {
         commands.push(Box::new(MoveLayer::into_group(id, i + 1, group)));
     }
     if kind == NewLayer::Mask {
-        commands.push(Box::new(SetLayerMask::new(id, Some(MaskMode::Normal))));
+        commands.push(Box::new(SetLayerMask::new(
+            id,
+            Some(MaskMode::Normal),
+            MaskSide::Below,
+        )));
     }
     if session
         .execute(Box::new(Batch::new("Add Layer", commands)))
